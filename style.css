@@ -92,3 +92,16 @@ main,main>section,.panel,.form-grid,.form-grid>*,.metrics,.metrics>*,.project-ca
 @media(max-width:680px){.platform-heading h2{flex-basis:100%;margin-bottom:0}.platform-heading>.button-row{width:100%;justify-content:flex-end}.platform-heading>.button-row button{white-space:normal}}
 
 .provident-entry{display:block;margin:0 0 20px auto}#providentForm select,#providentForm input{width:100%}#providentEditor{max-width:600px}
+
+#sidebarToggle{display:none}
+@media (min-width:761px){
+ #sidebar{overflow-y:auto;overscroll-behavior-y:contain}
+ #sidebar > *{flex-shrink:0}
+ #sidebarToggle{display:inline-block;white-space:nowrap}
+ .sidebar-collapsed #sidebar{display:none}
+ .sidebar-collapsed main{margin-left:0}
+}
+@media (min-width:761px) and (orientation:landscape) and (max-height:550px){
+ #sidebar{padding-block:14px}
+ #sidebar nav{margin-top:18px}
+}
