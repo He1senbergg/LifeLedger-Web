@@ -132,6 +132,34 @@ async function sync(force=false){if(busy)return;if(!localMode&&!token){syncStatu
   await persist(s=>({...acknowledge(s,next,ops,metaOps,new Date().toISOString()),remoteSha:writtenSha}));logEvent('sync','success',performance.now()-syncStarted);finishSuccessfulSync();render();return;
  }
 }catch(e){if(syncWasStopped())return;logEvent('sync','failed:'+(/令牌|登录/.test(e.message)?'credential':/大文件/.test(e.message)?'github-blob':/校验/.test(e.message)?'ledger-validation':/本机/.test(e.message)?'local-bridge':'request'),performance.now()-syncStarted);notice('同步暂未完成：'+e.message.replace(/[。.]$/,'')+'。当前设备的修改仍保留。');pauseAutoSync('同步失败，待同步修改已保留。自动同步已暂停，可手动重试。');}finally{busy=false;setSyncControls(false);}}
+async function refreshFromGitHub(){
+ if(busy||localMode)return;
+ if(!token){toast('请先在此设备配置 GitHub 访问令牌。');return;}
+ if(!navigator.onLine){toast('离线中，无法拉取 GitHub 账本。');return;}
+ busy=true;
+ setSyncControls(true);
+ try{
+  const remote=await cloudRead(true);
+  await persist(current=>{
+   ensureSyncActive();
+   return {...current,ledger:remote.ledger,remoteSha:remote.sha};
+  });
+  conflicts=mergePending(state.ledger,state.pending).conflicts;
+  notice('');
+  syncStage='';
+  const pending=pendingCount();
+  syncFeedback=pending?`已拉取 GitHub 账本，${pending} 项本机修改仍待上传。`:'已拉取 GitHub 账本。';
+  if(autoSyncPaused&&$('autoSync').checked)syncFeedback+='自动同步仍暂停。';
+  render();
+ }catch(e){
+  if(syncWasStopped())return;
+  notice('拉取失败：'+e.message.replace(/[。.]$/,'')+'。本机修改仍保留。');
+  pauseAutoSync('拉取失败，自动同步已暂停。');
+ }finally{
+  busy=false;
+  setSyncControls(false);
+ }
+}
 async function rebuildFromGitHub(){
  if(busy||localMode)return;
  if(!token){toast('请先在此设备配置 GitHub 访问令牌。');return;}
@@ -268,7 +296,7 @@ async function start(){
 }catch(e){notice('本地账本无法打开：'+e.message+'。请保留当前浏览器数据，不要清理缓存。');$('add').disabled=true;return;}
  document.querySelectorAll('.nav').forEach(b=>b.onclick=()=>setView(b.dataset.view));$('add').onclick=()=>openEditor();$('closeEditor').onclick=()=>$('editor').close();$('recordForm').onsubmit=e=>{e.preventDefault();saveRecord();};$('recordForm').elements.kind.onchange=hint;$('saveAnother').onclick=()=>saveRecord(true);$('delete').onclick=()=>deleteRecord().catch(e=>toast(e.message));$('sync').onclick=()=>sync();$('more').onclick=()=>{pageSize+=150;render();};
  for(const id of ['month','monthEnd','currency','kindFilter','accountFilter','tagFilter'])$(id).onchange=()=>{if($('month').value>$('monthEnd').value){if(id==='month')$('monthEnd').value=$('month').value;else $('month').value=$('monthEnd').value;}pageSize=150;bulkSelection.clear();render();};$('search').oninput=()=>{pageSize=150;bulkSelection.clear();render();};$('rows').onclick=e=>{const row=e.target.closest('[data-id]');if(row){if(bulkMode)toggleBulkRow(row.dataset.id);else openEditor(row.dataset.id);}};$('rows').onkeydown=e=>{if(['Enter',' '].includes(e.key)&&e.target.dataset.id){e.preventDefault();if(bulkMode)toggleBulkRow(e.target.dataset.id);else openEditor(e.target.dataset.id);}};$('issues').onclick=e=>{if(e.target.dataset.issueId)openEditor(e.target.dataset.issueId);};$('conflicts').onclick=e=>{if(e.target.dataset.conflict)chooseConflict(e.target.dataset.conflict,e.target.dataset.choice).catch(e=>toast(e.message));};
- $('settingsForm').onsubmit=async e=>{e.preventDefault();if(busy)return;const nextToken=$('token').value.trim();if(!nextToken){toast('请填写 GitHub 访问令牌。');return;}try{authHeaders(nextToken);}catch(err){toast(err.message);return;}token=nextToken;if($('remember').checked){localStorage.setItem('ll-token',token);sessionStorage.removeItem('ll-token');}else{sessionStorage.setItem('ll-token',token);localStorage.removeItem('ll-token');}await sync(true);};$('refreshFromGitHub').onclick=()=>sync(true);$('rebuildFromGitHub').onclick=()=>rebuildFromGitHub();$('disconnect').onclick=()=>{if(busy)return;token='';localStorage.removeItem('ll-token');sessionStorage.removeItem('ll-token');$('token').value='';render();toast('已断开 GitHub，本地账本仍保留。');};$('backup').onclick=()=>backup().catch(e=>toast(e.message));$('exportJson').onclick=()=>download(JSON.stringify(currentLedger(),null,2),'账本.json','application/json');$('exportCsv').onclick=()=>download(csv(all()),'流水.csv','text/csv;charset=utf-8');$('restore').onclick=()=>$('restoreFile').click();$('restoreFile').onchange=e=>restore(e.target.files[0]).catch(e=>toast('恢复失败：'+e.message));
+ $('settingsForm').onsubmit=async e=>{e.preventDefault();if(busy)return;const nextToken=$('token').value.trim();if(!nextToken){toast('请填写 GitHub 访问令牌。');return;}try{authHeaders(nextToken);}catch(err){toast(err.message);return;}token=nextToken;if($('remember').checked){localStorage.setItem('ll-token',token);sessionStorage.removeItem('ll-token');}else{sessionStorage.setItem('ll-token',token);localStorage.removeItem('ll-token');}await sync(true);};$('refreshFromGitHub').onclick=()=>refreshFromGitHub();$('rebuildFromGitHub').onclick=()=>rebuildFromGitHub();$('disconnect').onclick=()=>{if(busy)return;token='';localStorage.removeItem('ll-token');sessionStorage.removeItem('ll-token');$('token').value='';render();toast('已断开 GitHub，本地账本仍保留。');};$('backup').onclick=()=>backup().catch(e=>toast(e.message));$('exportJson').onclick=()=>download(JSON.stringify(currentLedger(),null,2),'账本.json','application/json');$('exportCsv').onclick=()=>download(csv(all()),'流水.csv','text/csv;charset=utf-8');$('restore').onclick=()=>$('restoreFile').click();$('restoreFile').onchange=e=>restore(e.target.files[0]).catch(e=>toast('恢复失败：'+e.message));
  $('exportPending').onclick=()=>exportPending().catch(e=>toast('导出失败：'+e.message));
  $('importPending').hidden=!localMode;
  $('importPending').onclick=()=>$('pendingFile').click();
