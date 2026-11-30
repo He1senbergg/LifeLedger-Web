@@ -32,9 +32,11 @@ function dayToday(){return new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shang
 function dbOpen(){return new Promise((resolve,reject)=>{const r=indexedDB.open('LifeLedger',1);r.onupgradeneeded=()=>r.result.createObjectStore('state');r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});}
 function dbGet(){return new Promise((resolve,reject)=>{const r=db.transaction('state').objectStore('state').get('main');r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});}
 function persist(update=s=>s){const job=writeChain.catch(()=>{}).then(()=>new Promise((resolve,reject)=>{const tx=db.transaction('state','readwrite'),store=tx.objectStore('state');let next;const request=store.get('main');request.onsuccess=()=>{try{next=typeof update==='function'?update(request.result||state):update;store.put(next,'main');}catch(e){reject(e);tx.abort();}};tx.oncomplete=()=>{state=next;resolve();};tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error||Error('本地保存被取消'));}));writeChain=job;return job;}
-async function jsonFetch(url,options={}){const response=await fetch(url,{...options,signal:AbortSignal.timeout(url==='/api/backup'?240000:30000)});if(!response.ok){let message;try{message=(await response.json()).error;}catch{}throw Error(message||`请求失败 (${response.status})`);}return response.json();}
+async function jsonFetch(url,options={}){const requestOptions=url.split('?')[0]==='/api/cloud'?options:{...options,signal:AbortSignal.timeout(url==='/api/backup'?240000:30000)};const response=await fetch(url,requestOptions);if(!response.ok){let message;try{message=(await response.json()).error;}catch{}throw Error(message||`请求失败 (${response.status})`);}return response.json();}
 function pendingCount(){return state.pending.length+Object.keys(state.pendingMeta).length;}
-function syncStatus(message){$('connection').textContent=navigator.onLine?'已连接网络':'离线可记账';$('syncLine').textContent=message||`${state.pending.length?`${state.pending.length} 笔待同步 · `:''}${Object.keys(state.pendingMeta).length?'设置修改待同步 · ':''}${state.lastSync?'上次同步 '+new Date(state.lastSync).toLocaleString('zh-CN',{hour12:false}):'已保存在当前设备'}${localMode?' · Windows 已连接 GitHub':token?' · 已填写 GitHub 令牌':' · 尚未连接 GitHub'}`;}
+let syncStage='',syncElapsedTimer,syncClockStart;
+function setSyncStage(stage){syncStage=stage+'…';syncStatus();}
+function syncStatus(message){$('connection').textContent=navigator.onLine?'已连接网络':'离线可记账';$('syncLine').textContent=message||syncStage||`${state.pending.length?`${state.pending.length} 笔待同步 · `:''}${Object.keys(state.pendingMeta).length?'设置修改待同步 · ':''}${state.lastSync?'上次同步 '+new Date(state.lastSync).toLocaleString('zh-CN',{hour12:false}):'已保存在当前设备'}${localMode?' · Windows 已连接 GitHub':token?' · 已填写 GitHub 令牌':' · 尚未连接 GitHub'}`;}
 function monthRange(){const start=$('month').value,end=$('monthEnd').value||start;return {start,end};}
 function monthName(m){return m.slice(0,4)+'年'+Number(m.slice(5))+'月';}
 function inMonthRange(r){const {start,end}=monthRange();return r.date.slice(0,7)>=start&&r.date.slice(0,7)<=end;}
@@ -82,20 +84,16 @@ async function deleteRecord(){if(saving||!editingRecord||!confirm('删除这笔�
 function b64(s){const b=new TextEncoder().encode(s);let v='';for(let i=0;i<b.length;i+=0x8000)v+=String.fromCharCode(...b.subarray(i,i+0x8000));return btoa(v);}
 function decode(s){return new TextDecoder().decode(Uint8Array.from(atob(s.replace(/\n/g,'')),c=>c.charCodeAt(0)));}
 const githubURL=()=>`https://api.github.com/repos/${REPO}/contents/${PATH.split('/').map(encodeURIComponent).join('/')}?ref=main`;
-async function githubRequest(stage,url,options,timeout,handleResponse){
- syncStatus(stage+'…');
- const controller=new AbortController();
- const timer=setTimeout(()=>controller.abort(),timeout);
+async function githubRequest(stage,url,options,handleResponse){
+ setSyncStage(stage);
  try{
-  const response=await fetch(url,{...options,signal:controller.signal});
-  return await handleResponse(response);
+  return await handleResponse(await fetch(url,options));
  }catch(e){
-  if(controller.signal.aborted)throw Error(stage+'超时，请切换网络后重试');
   if(e.name==='AbortError')throw Error(stage+'被浏览器中止，请保持页面在前台后重试');
   if(e instanceof TypeError)throw Error(stage+'时无法访问 api.github.com，请检查当前网络后重试');
   e.message=stage+'失败：'+e.message.replace(/[。.]$/,'');
   throw e;
- }finally{clearTimeout(timer);}
+ }
 }
 function checkGitHubRead(res){
  if(res.status===404)throw Error('请检查令牌是否授权私有 LifeLedger 仓库');
@@ -105,30 +103,30 @@ function checkGitHubRead(res){
 }
 async function cloudRead(force=false){
  const known=!force&&!pendingCount()?state.remoteSha:'';
- if(localMode){try{return await jsonFetch('/api/cloud'+(known?'?knownSha='+encodeURIComponent(known):''));}catch(e){if(e instanceof TypeError)throw Error('无法连接本机账本服务，请启动 Windows 账本服务后重试');throw e;}}
+ if(localMode){setSyncStage('通过 Windows 服务读取 GitHub 账本');try{return await jsonFetch('/api/cloud'+(known?'?knownSha='+encodeURIComponent(known):''));}catch(e){if(e instanceof TypeError)throw Error('无法连接本机账本服务，请启动 Windows 账本服务后重试');throw e;}}
  const headers=authHeaders(token);
- const meta=await githubRequest('读取 GitHub 账本版本',githubURL(),{headers,cache:'no-store'},30000,res=>{
+ const meta=await githubRequest('读取 GitHub 账本版本',githubURL(),{headers,cache:'no-store'},res=>{
   checkGitHubRead(res);
   return res.json();
  });
  if(known&&meta.sha===known)return {unchanged:true,sha:known};
- return readLedgerEnvelope(meta,sha=>githubRequest('下载 GitHub 账本',`https://api.github.com/repos/${REPO}/git/blobs/${sha}`,{headers:{...headers,Accept:'application/vnd.github.raw+json'},cache:'no-store'},90000,res=>{
+ return readLedgerEnvelope(meta,sha=>githubRequest('下载 GitHub 账本',`https://api.github.com/repos/${REPO}/git/blobs/${sha}`,{headers:{...headers,Accept:'application/vnd.github.raw+json'},cache:'no-store'},res=>{
   checkGitHubRead(res);
   return res.text();
  }),decode,validateLedger);
 }
 
-async function cloudWrite(ledger,sha){if(localMode)return jsonFetch('/api/cloud',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ledger,sha})});return githubRequest('上传账本修改',githubURL().split('?')[0],{method:'PUT',headers:{...authHeaders(token),'Content-Type':'application/json'},body:JSON.stringify({message:'账本：同步流水',content:b64(JSON.stringify(ledger)),sha,branch:'main'})},90000,res=>{if(!res.ok){const e=Error(res.status===403?'GitHub 拒绝写入（403），请检查令牌是否有 Contents 写权限或 API 是否限流':`GitHub 返回 HTTP ${res.status}`);e.conflict=[409,422].includes(res.status);throw e;}return res.json();});}
-async function sync(force=false){if(busy)return;if(!localMode&&!token){syncStatus('已保存在当前设备。请到「同步与备份」连接 GitHub。');return;}if(!navigator.onLine){syncStatus('离线中，修改已保存在当前设备，联网后自动补同步。');return;}const syncStarted=performance.now();busy=true;setSyncControls(true);notice('');syncStatus('正在同步…');try{
+async function cloudWrite(ledger,sha){if(localMode){setSyncStage('通过 Windows 服务上传账本修改');return jsonFetch('/api/cloud',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ledger,sha})});}return githubRequest('上传账本修改',githubURL().split('?')[0],{method:'PUT',headers:{...authHeaders(token),'Content-Type':'application/json'},body:JSON.stringify({message:'账本：同步流水',content:b64(JSON.stringify(ledger)),sha,branch:'main'})},res=>{if(!res.ok){const e=Error(res.status===403?'GitHub 拒绝写入（403），请检查令牌是否有 Contents 写权限或 API 是否限流':`GitHub 返回 HTTP ${res.status}`);e.conflict=[409,422].includes(res.status);throw e;}return res.json();});}
+async function sync(force=false){if(busy)return;if(!localMode&&!token){syncStatus('已保存在当前设备。请到「同步与备份」连接 GitHub。');return;}if(!navigator.onLine){syncStatus('离线中，修改已保存在当前设备，联网后自动补同步。');return;}const syncStarted=performance.now();busy=true;setSyncControls(true);notice('');setSyncStage('正在同步');try{
  for(let retry=0;retry<3;retry++){
-  let remote=await cloudRead(force);await persist();if(remote.unchanged){if(pendingCount())remote=await cloudRead(true);else{await persist(s=>({...s,lastSync:new Date().toISOString()}));notice('');syncStatus();logEvent('sync','unchanged',performance.now()-syncStarted);if(pendingCount())scheduleSync();return;}}let writtenSha=remote.sha;const ops=state.pending.slice();const metaOps={...state.pendingMeta};const result=mergePending(remote.ledger,ops);conflicts=result.conflicts;
+  let remote=await cloudRead(force);await persist();if(remote.unchanged){if(pendingCount())remote=await cloudRead(true);else{await persist(s=>({...s,lastSync:new Date().toISOString()}));notice('');syncStage='';syncStatus();logEvent('sync','unchanged',performance.now()-syncStarted);if(pendingCount())scheduleSync();return;}}let writtenSha=remote.sha;const ops=state.pending.slice();const metaOps={...state.pendingMeta};const result=mergePending(remote.ledger,ops);conflicts=result.conflicts;
   if(conflicts.length){await persist(s=>({...s,ledger:remote.ledger}));render();notice('有 '+conflicts.length+' 笔账在两端被修改，请在下方选择保留的版本。');return;}
   const projectMerge=mergeProjectMeta(result.ledger.meta??{},metaOps);if(projectMerge.conflicts.length){await persist(s=>({...s,ledger:remote.ledger}));setView('projects');notice('项目方案在两端被修改，请选择保留版本。');return;}const recordsChanged=result.ledger.records.some((record,index)=>record!==remote.ledger.records[index]);
   const metaChanged=Object.keys(metaOps).some(key=>JSON.stringify(projectMerge.meta[key])!==JSON.stringify(remote.ledger.meta?.[key]));
   const needsUpload=recordsChanged||metaChanged;
   const next=needsUpload?{...result.ledger,meta:projectMerge.meta,updatedAt:new Date().toISOString()}:remote.ledger;
   if(needsUpload){try{const saved=await cloudWrite(next,remote.sha);writtenSha=saved.sha||saved.content?.sha||null;}catch(e){if((e.conflict||e.message.includes('(409)'))&&retry<2)continue;throw e;}}
-  await persist(s=>({...acknowledge(s,next,ops,metaOps,new Date().toISOString()),remoteSha:writtenSha}));logEvent('sync','success',performance.now()-syncStarted);notice('');render();if(pendingCount())scheduleSync();return;
+  await persist(s=>({...acknowledge(s,next,ops,metaOps,new Date().toISOString()),remoteSha:writtenSha}));logEvent('sync','success',performance.now()-syncStarted);notice('');syncStage='';render();if(pendingCount())scheduleSync();return;
  }
 }catch(e){logEvent('sync','failed:'+(/令牌|登录/.test(e.message)?'credential':/大文件/.test(e.message)?'github-blob':/校验/.test(e.message)?'ledger-validation':/本机/.test(e.message)?'local-bridge':'request'),performance.now()-syncStarted);notice('同步暂未完成：'+e.message.replace(/[。.]$/,'')+'。当前设备的修改仍保留。');syncStatus('同步失败，待同步修改已保留。');}finally{busy=false;setSyncControls(false);}}
 async function rebuildFromGitHub(){
@@ -145,6 +143,7 @@ async function rebuildFromGitHub(){
   const count=remote.ledger.records.filter(r=>!r.deleted).length;
   const settings=Object.keys(before.pendingMeta).length;
   if(!confirm(`已校验 GitHub 账本（${count} 笔有效流水）。确定替换本机账本，并丢弃本机 ${before.pending.length} 笔待同步流水和 ${settings} 项待同步设置？`)){
+   syncStage='';
    syncStatus();
    return;
   }
@@ -156,6 +155,7 @@ async function rebuildFromGitHub(){
   bulkUndo=null;
   bulkSelection.clear();
   notice('');
+  syncStage='';
   render();
   toast('已用 GitHub 账本重建本机数据。');
  }catch(e){
@@ -166,7 +166,21 @@ async function rebuildFromGitHub(){
   setSyncControls(false);
  }
 }
+function renderSyncElapsed(running){
+ const seconds=Math.floor((performance.now()-syncClockStart)/1000);
+ $('syncElapsed').textContent=` · ${running?'已等待':'本次耗时'} ${seconds} 秒`;
+}
 function setSyncControls(disabled){
+ if(disabled){
+  syncClockStart=performance.now();
+  renderSyncElapsed(true);
+  syncElapsedTimer=setInterval(()=>renderSyncElapsed(true),1000);
+ }else{
+  clearInterval(syncElapsedTimer);
+  renderSyncElapsed(false);
+  if(syncStage&&$('syncLine').textContent===syncStage){syncStage='';syncStatus();}
+  syncStage='';
+ }
  for(const id of ['sync','connect','disconnect','refreshFromGitHub','rebuildFromGitHub'])$(id).disabled=disabled;
 }
 function scheduleSync(){clearTimeout(syncTimer);syncTimer=setTimeout(sync,1800);}
