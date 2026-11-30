@@ -34,9 +34,9 @@ function dbGet(){return new Promise((resolve,reject)=>{const r=db.transaction('s
 function persist(update=s=>s){const job=writeChain.catch(()=>{}).then(()=>new Promise((resolve,reject)=>{const tx=db.transaction('state','readwrite'),store=tx.objectStore('state');let next;const request=store.get('main');request.onsuccess=()=>{try{next=typeof update==='function'?update(request.result||state):update;store.put(next,'main');}catch(e){reject(e);tx.abort();}};tx.oncomplete=()=>{state=next;resolve();};tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error||Error('本地保存被取消'));}));writeChain=job;return job;}
 async function jsonFetch(url,options={}){const requestOptions=url.split('?')[0]==='/api/cloud'?options:{...options,signal:AbortSignal.timeout(url==='/api/backup'?240000:30000)};const response=await fetch(url,requestOptions);if(!response.ok){let message;try{message=(await response.json()).error;}catch{}throw Error(message||`请求失败 (${response.status})`);}return response.json();}
 function pendingCount(){return state.pending.length+Object.keys(state.pendingMeta).length;}
-let syncStage='',syncElapsedTimer,syncClockStart,syncController,autoSyncPaused=false;
+let syncStage='',syncElapsedTimer,syncClockStart,syncController,syncFeedback='',autoSyncPaused=localStorage.getItem('ll-auto-sync-paused')==='true';
 function setSyncStage(stage){syncStage=stage+'…';syncStatus();}
-function syncStatus(message){$('connection').textContent=navigator.onLine?'已连接网络':'离线可记账';$('syncLine').textContent=message||syncStage||`${state.pending.length?`${state.pending.length} 笔待同步 · `:''}${Object.keys(state.pendingMeta).length?'设置修改待同步 · ':''}${state.lastSync?'上次同步 '+new Date(state.lastSync).toLocaleString('zh-CN',{hour12:false}):'已保存在当前设备'}${localMode?' · Windows 已连接 GitHub':token?' · 已填写 GitHub 令牌':' · 尚未连接 GitHub'}`;}
+function syncStatus(message){$('connection').textContent=navigator.onLine?'已连接网络':'离线可记账';$('syncLine').textContent=message||syncStage||syncFeedback||`${state.pending.length?`${state.pending.length} 笔待同步 · `:''}${Object.keys(state.pendingMeta).length?'设置修改待同步 · ':''}${state.lastSync?'上次同步 '+new Date(state.lastSync).toLocaleString('zh-CN',{hour12:false}):'已保存在当前设备'}${localMode?' · Windows 已连接 GitHub':token?' · 已填写 GitHub 令牌':' · 尚未连接 GitHub'}`;}
 function monthRange(){const start=$('month').value,end=$('monthEnd').value||start;return {start,end};}
 function monthName(m){return m.slice(0,4)+'年'+Number(m.slice(5))+'月';}
 function inMonthRange(r){const {start,end}=monthRange();return r.date.slice(0,7)>=start&&r.date.slice(0,7)<=end;}
@@ -120,18 +120,18 @@ async function cloudRead(force=false){
 }
 
 async function cloudWrite(ledger,sha){if(localMode){setSyncStage('通过 Windows 服务上传账本修改');return jsonFetch('/api/cloud',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ledger,sha}),signal:syncController?.signal});}return githubRequest('上传账本修改',githubURL().split('?')[0],{method:'PUT',headers:{...authHeaders(token),'Content-Type':'application/json'},body:JSON.stringify({message:'账本：同步流水',content:b64(JSON.stringify(ledger)),sha,branch:'main'})},res=>{if(!res.ok){const e=Error(res.status===403?'GitHub 拒绝写入（403），请检查令牌是否有 Contents 写权限或 API 是否限流':`GitHub 返回 HTTP ${res.status}`);e.conflict=[409,422].includes(res.status);throw e;}return res.json();});}
-async function sync(force=false){if(busy)return;if(!localMode&&!token){syncStatus('已保存在当前设备。请到「同步与备份」连接 GitHub。');return;}if(!navigator.onLine){syncStatus('离线中，修改已保存在当前设备。');return;}const syncStarted=performance.now();busy=true;setSyncControls(true);notice('');setSyncStage('正在同步');try{
+async function sync(force=false){if(busy)return;if(!localMode&&!token){syncStatus('已保存在当前设备。请到「同步与备份」连接 GitHub。');return;}if(!navigator.onLine){syncStatus('离线中，修改已保存在当前设备。');return;}const syncStarted=performance.now();busy=true;clearTimeout(syncTimer);setSyncControls(true);setSyncStage('正在同步');try{
  for(let retry=0;retry<3;retry++){
-  let remote=await cloudRead(force);await persist();ensureSyncActive();if(remote.unchanged){if(pendingCount()){remote=await cloudRead(true);ensureSyncActive();}else{await persist(s=>({...s,lastSync:new Date().toISOString()}));notice('');syncStage='';syncStatus();logEvent('sync','unchanged',performance.now()-syncStarted);if(pendingCount())scheduleSync();return;}}let writtenSha=remote.sha;const ops=state.pending.slice();const metaOps={...state.pendingMeta};const result=mergePending(remote.ledger,ops);conflicts=result.conflicts;
-  if(conflicts.length){await persist(s=>({...s,ledger:remote.ledger}));render();notice('有 '+conflicts.length+' 笔账在两端被修改，请在下方选择保留的版本。');return;}
-  const projectMerge=mergeProjectMeta(result.ledger.meta??{},metaOps);if(projectMerge.conflicts.length){await persist(s=>({...s,ledger:remote.ledger}));setView('projects');notice('项目方案在两端被修改，请选择保留版本。');return;}const recordsChanged=result.ledger.records.some((record,index)=>record!==remote.ledger.records[index]);
+  let remote=await cloudRead(force);await persist();ensureSyncActive();if(remote.unchanged){if(pendingCount()){remote=await cloudRead(true);ensureSyncActive();}else{await persist(s=>({...s,lastSync:new Date().toISOString()}));finishSuccessfulSync();syncStatus();logEvent('sync','unchanged',performance.now()-syncStarted);if(pendingCount())scheduleSync();return;}}let writtenSha=remote.sha;const ops=state.pending.slice();const metaOps={...state.pendingMeta};const result=mergePending(remote.ledger,ops);conflicts=result.conflicts;
+  if(conflicts.length){await persist(s=>({...s,ledger:remote.ledger}));syncFeedback='请选择要保留的流水版本。';render();notice('有 '+conflicts.length+' 笔账在两端被修改，请在下方选择保留的版本。');return;}
+  const projectMerge=mergeProjectMeta(result.ledger.meta??{},metaOps);if(projectMerge.conflicts.length){await persist(s=>({...s,ledger:remote.ledger}));syncFeedback='请选择要保留的项目版本。';setView('projects');notice('项目方案在两端被修改，请选择保留版本。');return;}const recordsChanged=result.ledger.records.some((record,index)=>record!==remote.ledger.records[index]);
   const metaChanged=Object.keys(metaOps).some(key=>JSON.stringify(projectMerge.meta[key])!==JSON.stringify(remote.ledger.meta?.[key]));
   const needsUpload=recordsChanged||metaChanged;
   const next=needsUpload?{...result.ledger,meta:projectMerge.meta,updatedAt:new Date().toISOString()}:remote.ledger;
   if(needsUpload){try{const saved=await cloudWrite(next,remote.sha);writtenSha=saved.sha||saved.content?.sha||null;}catch(e){if((e.conflict||e.message.includes('(409)'))&&retry<2)continue;throw e;}}
-  await persist(s=>({...acknowledge(s,next,ops,metaOps,new Date().toISOString()),remoteSha:writtenSha}));logEvent('sync','success',performance.now()-syncStarted);notice('');syncStage='';render();if(pendingCount())scheduleSync();return;
+  await persist(s=>({...acknowledge(s,next,ops,metaOps,new Date().toISOString()),remoteSha:writtenSha}));logEvent('sync','success',performance.now()-syncStarted);finishSuccessfulSync();render();if(pendingCount())scheduleSync();return;
  }
-}catch(e){if(syncWasStopped())return;logEvent('sync','failed:'+(/令牌|登录/.test(e.message)?'credential':/大文件/.test(e.message)?'github-blob':/校验/.test(e.message)?'ledger-validation':/本机/.test(e.message)?'local-bridge':'request'),performance.now()-syncStarted);notice('同步暂未完成：'+e.message.replace(/[。.]$/,'')+'。当前设备的修改仍保留。');syncStatus('同步失败，待同步修改已保留。');}finally{busy=false;setSyncControls(false);}}
+}catch(e){if(syncWasStopped())return;logEvent('sync','failed:'+(/令牌|登录/.test(e.message)?'credential':/大文件/.test(e.message)?'github-blob':/校验/.test(e.message)?'ledger-validation':/本机/.test(e.message)?'local-bridge':'request'),performance.now()-syncStarted);notice('同步暂未完成：'+e.message.replace(/[。.]$/,'')+'。当前设备的修改仍保留。');pauseAutoSync('同步失败，待同步修改已保留。自动同步已暂停，可手动重试。');}finally{busy=false;setSyncControls(false);}}
 async function rebuildFromGitHub(){
  if(busy||localMode)return;
  if(!token){toast('请先在此设备配置 GitHub 访问令牌。');return;}
@@ -158,14 +158,13 @@ async function rebuildFromGitHub(){
   conflicts=[];
   bulkUndo=null;
   bulkSelection.clear();
-  notice('');
-  syncStage='';
+  finishSuccessfulSync();
   render();
   toast('已用 GitHub 账本重建本机数据。');
  }catch(e){
   if(syncWasStopped())return;
   notice('重建失败：'+e.message.replace(/[。.]$/,'')+'。');
-  syncStatus('重建未完成，本机已保存的数据仍可使用。');
+  pauseAutoSync('重建未完成，本机数据仍保留。自动同步已暂停。');
  }finally{
   busy=false;
   setSyncControls(false);
@@ -180,8 +179,7 @@ function ensureSyncActive(){
 }
 function syncWasStopped(){
  if(!syncController?.signal.aborted)return false;
- syncStage='';
- syncStatus('已停止等待。修改保留在本机，下次同步会核对 GitHub。');
+ pauseAutoSync('已停止等待，自动同步已暂停。修改保留在本机。');
  return true;
 }
 function setSyncControls(disabled){
@@ -201,11 +199,29 @@ function setSyncControls(disabled){
  }
  for(const id of ['sync','connect','disconnect','refreshFromGitHub','rebuildFromGitHub'])$(id).disabled=disabled;
 }
+function setAutoSyncPaused(paused){
+ autoSyncPaused=paused;
+ if(paused)localStorage.setItem('ll-auto-sync-paused','true');
+ else localStorage.removeItem('ll-auto-sync-paused');
+}
+function pauseAutoSync(message){
+ clearTimeout(syncTimer);
+ setAutoSyncPaused(true);
+ syncStage='';
+ syncFeedback=message;
+ syncStatus();
+}
+function finishSuccessfulSync(){
+ setAutoSyncPaused(false);
+ syncFeedback='';
+ syncStage='';
+ notice('');
+}
 function autoSyncEnabled(){
  return $('autoSync').checked&&!autoSyncPaused;
 }
 function runAutoSync(){
- if(autoSyncEnabled())return sync();
+ if(autoSyncEnabled()&&(localMode||token))return sync();
 }
 function scheduleSync(){
  clearTimeout(syncTimer);
@@ -247,7 +263,7 @@ async function restore(file){if(!file)return;if(busy)throw Error('请等待同�
 async function start(){
  try{db=await dbOpen();const saved=await dbGet();if(saved){validateLedger(saved.ledger);state={...state,...saved};}if(localMode)try{const status=await jsonFetch('/api/status');if(status.nasPath)$('nasPath').value=status.nasPath;}catch{}if(localMode&&!state.ledger.records.length){const seed=validateLedger(await jsonFetch('/api/ledger'));await persist({...state,ledger:seed});}if(!state.ledger.records.length&&!token&&!localMode)notice('此设备首次使用。到「同步与备份」连接 GitHub，即可获取同一份账本。');
  $('localMode').hidden=!localMode;$('settingsForm').hidden=localMode;$('nasPath').readOnly=!localMode;if(!localMode)$('backup').textContent='请求 Windows 备份';$('token').value=token;$('remember').checked=!!localStorage.getItem('ll-token');
- const months=[...new Set(all().map(r=>r.date.slice(0,7)))].sort();$('month').value=months.at(-1)||dayToday().slice(0,7);$('monthEnd').value=$('month').value;$('kindFilter').innerHTML+=[...new Set([...KINDS,...all().map(r=>r.kind)].map(kindLabel))].map(k=>`<option value="${escape(k)}">${escape(k==='-'?'账户往来':kindLabel(k))}</option>`).join('');$('autoSync').checked=(localStorage.getItem('ll-auto-sync')??String(localMode))==='true';render();
+ const months=[...new Set(all().map(r=>r.date.slice(0,7)))].sort();$('month').value=months.at(-1)||dayToday().slice(0,7);$('monthEnd').value=$('month').value;$('kindFilter').innerHTML+=[...new Set([...KINDS,...all().map(r=>r.kind)].map(kindLabel))].map(k=>`<option value="${escape(k)}">${escape(k==='-'?'账户往来':kindLabel(k))}</option>`).join('');$('autoSync').checked=(localStorage.getItem('ll-auto-sync')??String(localMode))==='true';if(autoSyncPaused&&$('autoSync').checked)syncFeedback='自动同步已暂停，可点「同步账本」手动重试。';render();
 }catch(e){notice('本地账本无法打开：'+e.message+'。请保留当前浏览器数据，不要清理缓存。');$('add').disabled=true;return;}
  document.querySelectorAll('.nav').forEach(b=>b.onclick=()=>setView(b.dataset.view));$('add').onclick=()=>openEditor();$('closeEditor').onclick=()=>$('editor').close();$('recordForm').onsubmit=e=>{e.preventDefault();saveRecord();};$('recordForm').elements.kind.onchange=hint;$('saveAnother').onclick=()=>saveRecord(true);$('delete').onclick=()=>deleteRecord().catch(e=>toast(e.message));$('sync').onclick=()=>sync();$('more').onclick=()=>{pageSize+=150;render();};
  for(const id of ['month','monthEnd','currency','kindFilter','accountFilter','tagFilter'])$(id).onchange=()=>{if($('month').value>$('monthEnd').value){if(id==='month')$('monthEnd').value=$('month').value;else $('month').value=$('monthEnd').value;}pageSize=150;bulkSelection.clear();render();};$('search').oninput=()=>{pageSize=150;bulkSelection.clear();render();};$('rows').onclick=e=>{const row=e.target.closest('[data-id]');if(row){if(bulkMode)toggleBulkRow(row.dataset.id);else openEditor(row.dataset.id);}};$('rows').onkeydown=e=>{if(['Enter',' '].includes(e.key)&&e.target.dataset.id){e.preventDefault();if(bulkMode)toggleBulkRow(e.target.dataset.id);else openEditor(e.target.dataset.id);}};$('issues').onclick=e=>{if(e.target.dataset.issueId)openEditor(e.target.dataset.issueId);};$('conflicts').onclick=e=>{if(e.target.dataset.conflict)chooseConflict(e.target.dataset.conflict,e.target.dataset.choice).catch(e=>toast(e.message));};
@@ -263,20 +279,19 @@ async function start(){
 
  $('autoSync').onchange=()=>{
   localStorage.setItem('ll-auto-sync',String($('autoSync').checked));
-  autoSyncPaused=false;
-  if(localMode||token)runAutoSync();
+  clearTimeout(syncTimer);
+  if($('autoSync').checked){
+   setAutoSyncPaused(false);
+   runAutoSync();
+  }
  };
  $('cancelSync').onclick=()=>{
-  autoSyncPaused=true;
-  clearTimeout(syncTimer);
   $('cancelSync').disabled=true;
   syncController?.abort();
  };
  window.addEventListener('online',()=>{render();runAutoSync();});
  window.addEventListener('offline',render);
- document.addEventListener('visibilitychange',()=>{if(!document.hidden)runAutoSync();});
- setInterval(()=>{if(!document.hidden&&(localMode||token))runAutoSync();},60000);
- if(localMode||token)runAutoSync();
+ runAutoSync();
  if('serviceWorker'in navigator)navigator.serviceWorker.register('./sw.js',{updateViaCache:'none'}).catch(()=>{});
 }
 let fxData=null,fxBusy=false,fxError='',fxAttempt=0;
