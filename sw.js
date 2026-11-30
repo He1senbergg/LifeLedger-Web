@@ -1,4 +1,4 @@
-const CACHE='lifeledger-v48';
+const CACHE='lifeledger-v49';
 const ASSETS=['./','./index.html','./style.css','./app.mjs','./sync-transport.mjs','./core.mjs','./fx.mjs','./projects.mjs','./history.mjs','./finance.mjs','./finance-ui.mjs','./investment-engine.mjs','./investment-ui.mjs','./investment-events.mjs','./data-store.mjs','./tags.mjs','./statistics.mjs','./statistics-ui.mjs','./icon.svg','./manifest.webmanifest'];
 const assetURLs=new Set(ASSETS.map(asset=>new URL(asset,self.location.href).href));
 self.addEventListener('install',event=>{
