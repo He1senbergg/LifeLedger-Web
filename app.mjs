@@ -82,21 +82,43 @@ async function deleteRecord(){if(saving||!editingRecord||!confirm('删除这笔�
 function b64(s){const b=new TextEncoder().encode(s);let v='';for(let i=0;i<b.length;i+=0x8000)v+=String.fromCharCode(...b.subarray(i,i+0x8000));return btoa(v);}
 function decode(s){return new TextDecoder().decode(Uint8Array.from(atob(s.replace(/\n/g,'')),c=>c.charCodeAt(0)));}
 const githubURL=()=>`https://api.github.com/repos/${REPO}/contents/${PATH.split('/').map(encodeURIComponent).join('/')}?ref=main`;
-async function githubRequest(url,options,timeout,handleResponse){
+async function githubRequest(stage,url,options,timeout,handleResponse){
+ syncStatus(stage+'…');
  const controller=new AbortController();
  const timer=setTimeout(()=>controller.abort(),timeout);
  try{
   const response=await fetch(url,{...options,signal:controller.signal});
   return await handleResponse(response);
  }catch(e){
-  if(controller.signal.aborted)throw Error('连接 GitHub 超时，请切换网络后重试');
-  if(e instanceof TypeError)throw Error('浏览器无法访问 api.github.com，请检查当前网络后重试');
+  if(controller.signal.aborted)throw Error(stage+'超时，请切换网络后重试');
+  if(e.name==='AbortError')throw Error(stage+'被浏览器中止，请保持页面在前台后重试');
+  if(e instanceof TypeError)throw Error(stage+'时无法访问 api.github.com，请检查当前网络后重试');
+  e.message=stage+'失败：'+e.message.replace(/[。.]$/,'');
   throw e;
  }finally{clearTimeout(timer);}
 }
-async function cloudRead(force=false){const known=!force&&!pendingCount()?state.remoteSha:'';if(localMode){try{return await jsonFetch('/api/cloud'+(known?'?knownSha='+encodeURIComponent(known):''));}catch(e){if(e instanceof TypeError)throw Error('无法连接本机账本服务，请启动 Windows 账本服务后重试；本机待同步修改仍保留。');throw e;}}const headers=authHeaders(token);const read=async url=>githubRequest(url,{headers,cache:'no-store'},30000,res=>{if(res.status===404)throw Error('无法读取私有账本，请检查令牌是否授权 LifeLedger 仓库。');if(res.status===401)throw Error('GitHub 令牌已失效，请到同步与备份重新连接。');if(res.status===403)throw Error('GitHub 拒绝读取（403），请检查令牌权限、仓库授权或 API 限流。');if(!res.ok)throw Error(`GitHub 读取失败 (${res.status})`);return res.json();});const meta=await read(githubURL());if(known&&meta.sha===known)return {unchanged:true,sha:known};return readLedgerEnvelope(meta,sha=>read(`https://api.github.com/repos/${REPO}/git/blobs/${sha}`),decode,validateLedger);}
+function checkGitHubRead(res){
+ if(res.status===404)throw Error('请检查令牌是否授权私有 LifeLedger 仓库');
+ if(res.status===401)throw Error('GitHub 拒绝了当前令牌（401），请更换有效令牌');
+ if(res.status===403)throw Error('GitHub 拒绝读取（403），请检查令牌权限、仓库授权或 API 限流');
+ if(!res.ok)throw Error(`GitHub 返回 HTTP ${res.status}`);
+}
+async function cloudRead(force=false){
+ const known=!force&&!pendingCount()?state.remoteSha:'';
+ if(localMode){try{return await jsonFetch('/api/cloud'+(known?'?knownSha='+encodeURIComponent(known):''));}catch(e){if(e instanceof TypeError)throw Error('无法连接本机账本服务，请启动 Windows 账本服务后重试');throw e;}}
+ const headers=authHeaders(token);
+ const meta=await githubRequest('读取 GitHub 账本版本',githubURL(),{headers,cache:'no-store'},30000,res=>{
+  checkGitHubRead(res);
+  return res.json();
+ });
+ if(known&&meta.sha===known)return {unchanged:true,sha:known};
+ return readLedgerEnvelope(meta,sha=>githubRequest('下载 GitHub 账本',`https://api.github.com/repos/${REPO}/git/blobs/${sha}`,{headers:{...headers,Accept:'application/vnd.github.raw+json'},cache:'no-store'},90000,res=>{
+  checkGitHubRead(res);
+  return res.text();
+ }),decode,validateLedger);
+}
 
-async function cloudWrite(ledger,sha){if(localMode)return jsonFetch('/api/cloud',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ledger,sha})});return githubRequest(githubURL().split('?')[0],{method:'PUT',headers:{...authHeaders(token),'Content-Type':'application/json'},body:JSON.stringify({message:'账本：同步流水',content:b64(JSON.stringify(ledger)),sha,branch:'main'})},45000,res=>{if(!res.ok){const e=Error(res.status===403?'GitHub 拒绝写入（403），请检查令牌是否有 Contents 写权限或 API 是否限流':`GitHub 写入失败 (${res.status})`);e.conflict=[409,422].includes(res.status);throw e;}return res.json();});}
+async function cloudWrite(ledger,sha){if(localMode)return jsonFetch('/api/cloud',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ledger,sha})});return githubRequest('上传账本修改',githubURL().split('?')[0],{method:'PUT',headers:{...authHeaders(token),'Content-Type':'application/json'},body:JSON.stringify({message:'账本：同步流水',content:b64(JSON.stringify(ledger)),sha,branch:'main'})},45000,res=>{if(!res.ok){const e=Error(res.status===403?'GitHub 拒绝写入（403），请检查令牌是否有 Contents 写权限或 API 是否限流':`GitHub 返回 HTTP ${res.status}`);e.conflict=[409,422].includes(res.status);throw e;}return res.json();});}
 async function sync(force=false){if(busy)return;if(!localMode&&!token){syncStatus('已保存在当前设备。请到「同步与备份」连接 GitHub。');return;}if(!navigator.onLine){syncStatus('离线中，修改已保存在当前设备，联网后自动补同步。');return;}const syncStarted=performance.now();busy=true;setSyncControls(true);syncStatus('正在同步…');try{
  for(let retry=0;retry<3;retry++){
   let remote=await cloudRead(force);await persist();if(remote.unchanged){if(pendingCount())remote=await cloudRead(true);else{await persist(s=>({...s,lastSync:new Date().toISOString()}));notice('');syncStatus();logEvent('sync','unchanged',performance.now()-syncStarted);if(pendingCount())scheduleSync();return;}}let writtenSha=remote.sha;const ops=state.pending.slice();const metaOps={...state.pendingMeta};const result=mergePending(remote.ledger,ops);conflicts=result.conflicts;
@@ -105,9 +127,44 @@ async function sync(force=false){if(busy)return;if(!localMode&&!token){syncStatu
   if(ops.length||Object.keys(metaOps).length){try{const saved=await cloudWrite(next,remote.sha);writtenSha=saved.sha||saved.content?.sha||null;}catch(e){if((e.conflict||e.message.includes('(409)'))&&retry<2)continue;throw e;}}
   await persist(s=>({...acknowledge(s,next,ops,metaOps,new Date().toISOString()),remoteSha:writtenSha}));logEvent('sync','success',performance.now()-syncStarted);notice('');render();if(pendingCount())scheduleSync();return;
  }
-}catch(e){logEvent('sync','failed:'+(/令牌|登录/.test(e.message)?'credential':/大文件/.test(e.message)?'github-blob':/校验/.test(e.message)?'ledger-validation':/本机/.test(e.message)?'local-bridge':'request'),performance.now()-syncStarted);notice('同步暂未完成：'+e.message+'。当前设备的修改仍保留。');syncStatus('同步失败，待同步修改已保留。');}finally{busy=false;setSyncControls(false);}}
+}catch(e){logEvent('sync','failed:'+(/令牌|登录/.test(e.message)?'credential':/大文件/.test(e.message)?'github-blob':/校验/.test(e.message)?'ledger-validation':/本机/.test(e.message)?'local-bridge':'request'),performance.now()-syncStarted);notice('同步暂未完成：'+e.message.replace(/[。.]$/,'')+'。当前设备的修改仍保留。');syncStatus('同步失败，待同步修改已保留。');}finally{busy=false;setSyncControls(false);}}
+async function rebuildFromGitHub(){
+ if(busy||localMode)return;
+ if(!token){toast('请先在此设备配置 GitHub 访问令牌。');return;}
+ if(!confirm('以 GitHub 为准重建本机账本？下载并校验成功后，你可以确认丢弃本机待同步的流水和设置。此操作只读取 GitHub。'))return;
+ busy=true;
+ setSyncControls(true);
+ try{
+  const remote=await cloudRead(true);
+  const before=await dbGet()||state;
+  const pendingSignature=s=>JSON.stringify([s.pending,s.pendingMeta]);
+  const signature=pendingSignature(before);
+  const count=remote.ledger.records.filter(r=>!r.deleted).length;
+  const settings=Object.keys(before.pendingMeta).length;
+  if(!confirm(`已校验 GitHub 账本（${count} 笔有效流水）。确定替换本机账本，并丢弃本机 ${before.pending.length} 笔待同步流水和 ${settings} 项待同步设置？`)){
+   syncStatus();
+   return;
+  }
+  await persist(current=>{
+   if(pendingSignature(current)!==signature||current.remoteSha!==before.remoteSha)throw Error('本机账本已有新修改，请重新检查后重试');
+   return {...current,ledger:remote.ledger,remoteSha:remote.sha,pending:[],pendingMeta:{},lastSync:new Date().toISOString()};
+  });
+  conflicts=[];
+  bulkUndo=null;
+  bulkSelection.clear();
+  notice('');
+  render();
+  toast('已用 GitHub 账本重建本机数据。');
+ }catch(e){
+  notice('重建失败：'+e.message.replace(/[。.]$/,'')+'。');
+  syncStatus('重建未完成，本机已保存的数据仍可使用。');
+ }finally{
+  busy=false;
+  setSyncControls(false);
+ }
+}
 function setSyncControls(disabled){
- for(const id of ['sync','connect','disconnect','refreshFromGitHub'])$(id).disabled=disabled;
+ for(const id of ['sync','connect','disconnect','refreshFromGitHub','rebuildFromGitHub'])$(id).disabled=disabled;
 }
 function scheduleSync(){clearTimeout(syncTimer);syncTimer=setTimeout(sync,1800);}
 function renderConflicts(){ $('conflictsPanel').hidden=!conflicts.length;$('conflicts').innerHTML=conflicts.map(c=>`<div class="conflict"><strong>${escape(c.local.date)} · ${escape(c.local.category)}</strong><pre>本机：${escape([c.local.kind,c.local.description,c.local.account,money(c.local.amount,c.local.currency),c.local.deleted?'已删除':''].join(' · '))}\n云端：${escape(c.remote?[c.remote.kind,c.remote.description,c.remote.account,money(c.remote.amount,c.remote.currency),c.remote.deleted?'已删除':''].join(' · '):'没有这笔记录')}</pre><button class="primary" data-conflict="${escape(c.id)}" data-choice="local">保留本机版本</button> <button class="secondary" data-conflict="${escape(c.id)}" data-choice="remote">保留云端版本</button></div>`).join('');}
@@ -122,7 +179,7 @@ async function start(){
 }catch(e){notice('本地账本无法打开：'+e.message+'。请保留当前浏览器数据，不要清理缓存。');$('add').disabled=true;return;}
  document.querySelectorAll('.nav').forEach(b=>b.onclick=()=>setView(b.dataset.view));$('add').onclick=()=>openEditor();$('closeEditor').onclick=()=>$('editor').close();$('recordForm').onsubmit=e=>{e.preventDefault();saveRecord();};$('recordForm').elements.kind.onchange=hint;$('saveAnother').onclick=()=>saveRecord(true);$('delete').onclick=()=>deleteRecord().catch(e=>toast(e.message));$('sync').onclick=()=>sync();$('more').onclick=()=>{pageSize+=150;render();};
  for(const id of ['month','monthEnd','currency','kindFilter','accountFilter','tagFilter'])$(id).onchange=()=>{if($('month').value>$('monthEnd').value){if(id==='month')$('monthEnd').value=$('month').value;else $('month').value=$('monthEnd').value;}pageSize=150;bulkSelection.clear();render();};$('search').oninput=()=>{pageSize=150;bulkSelection.clear();render();};$('rows').onclick=e=>{const row=e.target.closest('[data-id]');if(row){if(bulkMode)toggleBulkRow(row.dataset.id);else openEditor(row.dataset.id);}};$('rows').onkeydown=e=>{if(['Enter',' '].includes(e.key)&&e.target.dataset.id){e.preventDefault();if(bulkMode)toggleBulkRow(e.target.dataset.id);else openEditor(e.target.dataset.id);}};$('issues').onclick=e=>{if(e.target.dataset.issueId)openEditor(e.target.dataset.issueId);};$('conflicts').onclick=e=>{if(e.target.dataset.conflict)chooseConflict(e.target.dataset.conflict,e.target.dataset.choice).catch(e=>toast(e.message));};
- $('settingsForm').onsubmit=async e=>{e.preventDefault();if(busy)return;const nextToken=$('token').value.trim();if(!nextToken){toast('请填写 GitHub 访问令牌。');return;}try{authHeaders(nextToken);}catch(err){toast(err.message);return;}token=nextToken;if($('remember').checked){localStorage.setItem('ll-token',token);sessionStorage.removeItem('ll-token');}else{sessionStorage.setItem('ll-token',token);localStorage.removeItem('ll-token');}await sync(true);};$('refreshFromGitHub').onclick=()=>sync(true);$('disconnect').onclick=()=>{if(busy)return;token='';localStorage.removeItem('ll-token');sessionStorage.removeItem('ll-token');$('token').value='';render();toast('已断开 GitHub，本地账本仍保留。');};$('backup').onclick=()=>backup().catch(e=>toast(e.message));$('exportJson').onclick=()=>download(JSON.stringify(currentLedger(),null,2),'账本.json','application/json');$('exportCsv').onclick=()=>download(csv(all()),'流水.csv','text/csv;charset=utf-8');$('restore').onclick=()=>$('restoreFile').click();$('restoreFile').onchange=e=>restore(e.target.files[0]).catch(e=>toast('恢复失败：'+e.message));
+ $('settingsForm').onsubmit=async e=>{e.preventDefault();if(busy)return;const nextToken=$('token').value.trim();if(!nextToken){toast('请填写 GitHub 访问令牌。');return;}try{authHeaders(nextToken);}catch(err){toast(err.message);return;}token=nextToken;if($('remember').checked){localStorage.setItem('ll-token',token);sessionStorage.removeItem('ll-token');}else{sessionStorage.setItem('ll-token',token);localStorage.removeItem('ll-token');}await sync(true);};$('refreshFromGitHub').onclick=()=>sync(true);$('rebuildFromGitHub').onclick=()=>rebuildFromGitHub();$('disconnect').onclick=()=>{if(busy)return;token='';localStorage.removeItem('ll-token');sessionStorage.removeItem('ll-token');$('token').value='';render();toast('已断开 GitHub，本地账本仍保留。');};$('backup').onclick=()=>backup().catch(e=>toast(e.message));$('exportJson').onclick=()=>download(JSON.stringify(currentLedger(),null,2),'账本.json','application/json');$('exportCsv').onclick=()=>download(csv(all()),'流水.csv','text/csv;charset=utf-8');$('restore').onclick=()=>$('restoreFile').click();$('restoreFile').onchange=e=>restore(e.target.files[0]).catch(e=>toast('恢复失败：'+e.message));
  window.addEventListener('online',()=>{render();sync();});window.addEventListener('offline',render);document.addEventListener('visibilitychange',()=>{if(!document.hidden)sync();});setInterval(()=>{if(!document.hidden&&(localMode||token))sync();},60000);if('serviceWorker'in navigator)navigator.serviceWorker.register('./sw.js').catch(()=>{});
 }
 let fxData=null,fxBusy=false,fxError='',fxAttempt=0;
