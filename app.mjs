@@ -17,7 +17,7 @@ function escape(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':
 function toast(s){$('toast').textContent=s;$('toast').hidden=false;clearTimeout(toast.timer);toast.timer=setTimeout(()=>$('toast').hidden=true,5000);}
 function notice(s){$('banner').textContent=s;$('banner').hidden=!s;}
 function uid(){return crypto.randomUUID();}
-const moneyFormats=new Map();
+const moneyFormats=new Map(), weekdayFormat=new Intl.DateTimeFormat('zh-CN',{weekday:'long'});
 function money(n,c='CNY'){if(!moneyFormats.has(c))moneyFormats.set(c,new Intl.NumberFormat('zh-CN',{style:'currency',currency:c,minimumFractionDigits:2,maximumFractionDigits:2}));return moneyFormats.get(c).format(n);}
 let metricLayoutFrame;
 function layoutLedgerMetrics(){cancelAnimationFrame(metricLayoutFrame);metricLayoutFrame=requestAnimationFrame(()=>{const grid=document.querySelector('#ledgerView>.metrics');if(!grid||!grid.clientWidth)return;const gap=parseFloat(getComputedStyle(grid).columnGap)||0;let contentWidth=0;grid.querySelectorAll('.currency-metric-line').forEach(line=>{const parts=[...line.children];const width=parts.reduce((sum,part)=>sum+part.scrollWidth,0)+(parts.length-1)*(parseFloat(getComputedStyle(line).columnGap)||0);contentWidth=Math.max(contentWidth,width);});grid.querySelectorAll('[data-period-label]').forEach(label=>{contentWidth=Math.max(contentWidth,label.getBoundingClientRect().width);});const columns=[4,2,1].find(n=>(grid.clientWidth-(n-1)*gap)/n>=contentWidth+28)||1;grid.style.gridTemplateColumns=`repeat(${columns},minmax(0,1fr))`;grid.dataset.columns=columns;const cardWidth=(grid.clientWidth-(columns-1)*gap)/columns,padding=Math.max(12,Math.min(23,(cardWidth-contentWidth-4)/2));grid.querySelectorAll('article').forEach(card=>card.style.paddingInline=padding+'px');});}
@@ -45,11 +45,12 @@ function renderLedger(){
 const rs=all(),month=$('month').value,c=$('currency').value;
  const range=monthRange(),single=range.start===range.end,period=rs.filter(r=>r.date.slice(0,7)>=range.start&&r.date.slice(0,7)<=range.end),periodTotals=new Map;const sum=currency=>{if(!periodTotals.has(currency))periodTotals.set(currency,totals(period,currency));return periodTotals.get(currency);};const t=sum(c);document.querySelectorAll('[data-period-label]').forEach(el=>el.textContent=(single?'本月':'期间')+el.dataset.periodLabel);for(const k of ['income','expense','net','investment']){const currencies=c==='ALL'?[...new Set(period.map(r=>r.currency))].sort((a,b)=>(a==='CNY'?-1:b==='CNY'?1:a.localeCompare(b))):[c];$(k).innerHTML=currencies.length?currencies.map(currency=>`<span class="currency-metric-line"><span>${escape(money(sum(currency)[k],currency))}</span>${c==='ALL'?`<small>${currency}</small>`:''}</span>`).join(''):'—';$(k).classList.toggle('all-currency-sum',c==='ALL');}layoutLedgerMetrics();
  renderFilterOptions();const list=filtered();const visibleIds=new Set(list.map(r=>r.id));bulkSelection=new Set([...bulkSelection].filter(id=>visibleIds.has(id)));renderBulkToolbar();$('count').textContent=`${list.length.toLocaleString()} 笔${t.legacyNet?' · 历史净流出 '+money(t.legacyNet,c):''}`;$('listTitle').textContent=single?monthName(range.start)+'流水':monthName(range.start)+'—'+monthName(range.end)+'流水';
+ const meta=currentLedger().meta,pendingIds=new Set(state.pending.map(op=>op.record.id));
  const dayCounts=new Map,monthCounts=new Map;for(const r of list){dayCounts.set(r.date,(dayCounts.get(r.date)||0)+1);const month=r.date.slice(0,7);monthCounts.set(month,(monthCounts.get(month)||0)+1);}let html='',day='',groupMonth='';for(const r of list.slice(0,pageSize)){
   const recordMonth=r.date.slice(0,7);if(!single&&recordMonth!==groupMonth){groupMonth=recordMonth;html+=`<div class="month-heading"><h3>${monthName(recordMonth)}流水</h3><span>${monthCounts.get(recordMonth)} 笔</span></div>`;}
-  if(r.date!==day){day=r.date;html+=`<div class="day-heading"><span>${escape(day)} · ${new Date(day+'T12:00:00').toLocaleDateString('zh-CN',{weekday:'long'})}</span><span>${dayCounts.get(day)} 笔</span></div>`;}
-  const snapshot=isValuation(r),label=snapshot?money(r.amount,r.currency):(r.amount<0?'+':'−')+money(Math.abs(r.amount),r.currency);
-  html+=`<div class="row ${bulkMode?'bulk-selectable':''} ${bulkMode&&bulkSelection.has(r.id)?'bulk-selected':''}" tabindex="0" role="button" ${bulkMode?`aria-pressed="${bulkSelection.has(r.id)}"`:""} data-id="${escape(r.id)}" aria-label="${bulkMode?'选择':'编辑'} ${escape(r.category||r.description)} ${escape(label)}"><div class="row-icon ${kindColor(r.kind)}">${bulkMode?(bulkSelection.has(r.id)?'☑':'☐'):r.kind==='收入'?'↙':snapshot?'≈':r.kind.includes('支出')?'↗':'·'}</div><div><div class="row-title">${escape(r.category||r.description||'未填写事项')}</div><div class="row-note">${escape(r.description||r.account)}${tagsOf(r,currentLedger().meta).length?'<span class="record-tags">'+tagsOf(r,currentLedger().meta).map(t=>'<i>'+escape(t)+'</i>').join('')+'</span>':''}${r.tagSource&&!r.tagSource.reviewed&&r.tags?.length?' · 自动标签，可编辑':''}${state.pending.some(p=>p.record.id===r.id)?' · 待同步':''}</div></div><span class="badge">${escape(r.kind==='-'?'账户往来':kindLabel(r.kind))}</span><span class="row-account">${escape(r.account)}</span><div class="amount ${kindColor(r.kind)}">${escape(label)}</div><span class="row-arrow">›</span></div>`;
+  if(r.date!==day){day=r.date;html+=`<div class="day-heading"><span>${escape(day)} · ${weekdayFormat.format(new Date(day+'T12:00:00'))}</span><span>${dayCounts.get(day)} 笔</span></div>`;}
+  const tags=tagsOf(r,meta),snapshot=isValuation(r),label=snapshot?money(r.amount,r.currency):(r.amount<0?'+':'−')+money(Math.abs(r.amount),r.currency);
+  html+=`<div class="row ${bulkMode?'bulk-selectable':''} ${bulkMode&&bulkSelection.has(r.id)?'bulk-selected':''}" tabindex="0" role="button" ${bulkMode?`aria-pressed="${bulkSelection.has(r.id)}"`:""} data-id="${escape(r.id)}" aria-label="${bulkMode?'选择':'编辑'} ${escape(r.category||r.description)} ${escape(label)}"><div class="row-icon ${kindColor(r.kind)}">${bulkMode?(bulkSelection.has(r.id)?'☑':'☐'):r.kind==='收入'?'↙':snapshot?'≈':r.kind.includes('支出')?'↗':'·'}</div><div><div class="row-title">${escape(r.category||r.description||'未填写事项')}</div><div class="row-note">${escape(r.description||r.account)}${tags.length?'<span class="record-tags">'+tags.map(t=>'<i>'+escape(t)+'</i>').join('')+'</span>':''}${r.tagSource&&!r.tagSource.reviewed&&r.tags?.length?' · 自动标签，可编辑':''}${pendingIds.has(r.id)?' · 待同步':''}</div></div><span class="badge">${escape(r.kind==='-'?'账户往来':kindLabel(r.kind))}</span><span class="row-account">${escape(r.account)}</span><div class="amount ${kindColor(r.kind)}">${escape(label)}</div><span class="row-arrow">›</span></div>`;
  }
  $('rows').innerHTML=html||'<div class="empty">这个月份还没有匹配的记录。点「记一笔」开始。</div>';$('more').hidden=list.length<=pageSize;
 }
@@ -86,13 +87,21 @@ function decode(s){return new TextDecoder().decode(Uint8Array.from(atob(s.replac
 const githubURL=()=>`https://api.github.com/repos/${REPO}/contents/${PATH.split('/').map(encodeURIComponent).join('/')}?ref=main`;
 async function githubRequest(stage,url,options,handleResponse){
  setSyncStage(stage);
+ const parent=syncController?.signal, request=new AbortController();
+ const cancel=()=>request.abort();
+ if(parent?.aborted)cancel();
+ parent?.addEventListener('abort',cancel,{once:true});
+ const deadline=setTimeout(cancel,20000);
  try{
-  return await handleResponse(await fetch(url,{...options,signal:syncController?.signal}));
+  return await handleResponse(await fetch(url,{...options,signal:request.signal}));
  }catch(e){
-  if(e.name==='AbortError')throw Error(stage+'被浏览器中止，请保持页面在前台后重试');
+  if(e.name==='AbortError')throw Error(parent?.aborted?'已停止等待':stage+'超时（20 秒），可稍后重试');
   if(e instanceof TypeError)throw Error(stage+'时浏览器未能完成 GitHub 请求。可重试；若 GitHub 已保存，重试会自动确认');
   e.message=stage+'失败：'+e.message.replace(/[。.]$/,'');
   throw e;
+ }finally{
+  clearTimeout(deadline);
+  parent?.removeEventListener('abort',cancel);
  }
 }
 function checkGitHubRead(res){
@@ -119,16 +128,95 @@ async function cloudRead(force=false){
  return lastRemoteRead;
 }
 
-async function cloudWrite(ledger,sha){if(localMode){setSyncStage('通过 Windows 服务上传账本修改');return jsonFetch('/api/cloud',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ledger,sha}),signal:syncController?.signal});}return githubRequest('上传账本修改',githubURL().split('?')[0],{method:'PUT',headers:{...authHeaders(token),'Content-Type':'application/json'},body:JSON.stringify({message:'账本：同步流水',content:b64(JSON.stringify(ledger)),sha,branch:'main'})},res=>{if(!res.ok){const e=Error(res.status===403?'GitHub 拒绝写入（403），请检查令牌是否有 Contents 写权限或 API 是否限流':`GitHub 返回 HTTP ${res.status}`);e.conflict=[409,422].includes(res.status);throw e;}return res.json();});}
-async function sync(force=false){if(busy)return;if(!localMode&&!token){syncStatus('已保存在当前设备。请到「同步与备份」连接 GitHub。');return;}if(!navigator.onLine){syncStatus('离线中，修改已保存在当前设备。');return;}const syncStarted=performance.now();busy=true;clearTimeout(syncTimer);setSyncControls(true);setSyncStage('正在同步');try{
+function batchURL(id){return `https://api.github.com/repos/${REPO}/contents/.ledger-sync/${id}.json`;}
+async function readBatchStatus(id){
+ return githubRequest('检查 GitHub 合并状态',batchURL(id)+'?ref=main&check='+Date.now(),{headers:authHeaders(token),cache:'no-store'},async response=>{
+  if(response.status===404)return null;
+  checkGitHubRead(response);
+  const envelope=await response.json();
+  return envelope.encoding==='base64'&&envelope.content?JSON.parse(decode(envelope.content)).status??'queued':'queued';
+ });
+}
+async function submitBatch(batch){
+ const created=await githubRequest('上传账本改动',batchURL(batch.id),{method:'PUT',headers:{...authHeaders(token),'Content-Type':'application/json'},body:JSON.stringify({message:'账本：提交增量修改',content:b64(batch.payload),branch:'main'})},response=>{
+  if([409,422].includes(response.status))return false;
+  if(response.status===401)throw Error('GitHub 拒绝了当前令牌（401），请更换有效令牌');
+  if(!response.ok)throw Error(`GitHub 返回 HTTP ${response.status}，请检查 Contents 写权限`);
+  return true;
+ });
+ if(created)return 'queued';
+ const status=await readBatchStatus(batch.id);
+ if(!status)throw Error('GitHub 未接收本批修改，可稍后重试');
+ return status;
+}
+let confirmationTimer, confirmationChecks=0;
+function waitForBatch(){
+ syncStage='';
+ syncFeedback='改动已上传，等待 GitHub 合并。可以继续记账或稍后回来查看。';
+ syncStatus();
+ clearTimeout(confirmationTimer);
+ if(confirmationChecks<10)confirmationTimer=setTimeout(()=>sync(false,true),Math.min(30000,4000*++confirmationChecks));
+ else{syncFeedback='改动已上传，GitHub 尚未确认合并。可点「同步账本」重新检查。';syncStatus();}
+}
+async function resumeBatch(batch,status){
+ status??=await readBatchStatus(batch.id);
+ if(!status)status=await submitBatch(batch);
+ if(status==='queued'){waitForBatch();return true;}
+ if(status!=='applied'&&status!=='conflict'&&status!=='invalid')throw Error('GitHub 返回了未知的合并状态');
+ if(status==='invalid')throw Error('GitHub 无法校验本批修改，可下载待同步修改进行恢复');
+ const remote=status==='applied'?await cloudRead(true):null;
+ await persist(s=>{
+  ensureSyncActive();
+  if(s.syncBatch?.id!==batch.id)return s;
+  const updated=remote?{...acknowledge(s,remote.ledger,batch.ops,batch.metaOps,new Date().toISOString()),remoteSha:remote.sha}:s;
+  return {...updated,syncBatch:null};
+ });
+ if(!remote)return false;
+ conflicts=[];
+ finishSuccessfulSync();
+ if(pendingCount())syncFeedback='上一批已合并。此设备还有新修改待上传。';
+ render();
+ return true;
+}
+async function cloudWrite(ledger,sha,ops,metaOps){
+ if(localMode){
+  setSyncStage('通过 Windows 服务上传账本修改');
+  return jsonFetch('/api/cloud',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ledger,sha}),signal:syncController?.signal});
+ }
+ const payload=JSON.stringify({format:1,baseSha:sha,ops,metaOps});
+ const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(payload));
+ const id=Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join('');
+ await persist(s=>{
+  ensureSyncActive();
+  return s.syncBatch?s:{...s,syncBatch:{id,payload,ops,metaOps}};
+ });
+ const batch=state.syncBatch;
+ const status=batch.id===id?await submitBatch(batch):'queued';
+ if(status==='queued'){waitForBatch();return null;}
+ if(await resumeBatch(batch,status))return null;
+ const error=Error('这批修改与最新账本冲突，正在重新读取');
+ error.conflict=true;
+ throw error;
+}
+async function sync(force=false,checking=false){if(busy){if(checking)waitForBatch();return;}if(!localMode&&!token){syncStatus('已保存在当前设备。请到「同步与备份」连接 GitHub。');return;}if(!navigator.onLine){syncStatus('离线中，修改已保存在当前设备。');return;}const syncStarted=performance.now();busy=true;clearTimeout(syncTimer);clearTimeout(confirmationTimer);if(!checking)confirmationChecks=0;setSyncControls(true);setSyncStage('正在同步');try{
+ if(!localMode){
+  const latest=await dbGet();
+  if(latest?.syncBatch&&await resumeBatch(latest.syncBatch))return;
+  if(checking&&!latest?.syncBatch)return;
+  // Record versions let the server check conflicts without downloading the whole ledger first.
+  if(!latest?.syncBatch&&latest?.remoteSha&&latest.pending.length&&!Object.keys(latest.pendingMeta).length&&!conflicts.length){
+   try{await cloudWrite(null,latest.remoteSha,latest.pending,{});return;}
+   catch(e){if(!e.conflict)throw e;}
+  }
+ }
  for(let retry=0;retry<3;retry++){
   let remote=await cloudRead(force);await persist();ensureSyncActive();if(remote.unchanged){if(pendingCount()){remote=await cloudRead(true);ensureSyncActive();}else{await persist(s=>({...s,lastSync:new Date().toISOString()}));finishSuccessfulSync();syncStatus();logEvent('sync','unchanged',performance.now()-syncStarted);return;}}let writtenSha=remote.sha;const ops=state.pending.slice();const metaOps={...state.pendingMeta};const result=mergePending(remote.ledger,ops);conflicts=result.conflicts;
   if(conflicts.length){await persist(s=>({...s,ledger:remote.ledger}));syncFeedback='请选择要保留的流水版本。';render();notice('有 '+conflicts.length+' 笔账在两端被修改，请在下方选择保留的版本。');return;}
   const projectMerge=mergeProjectMeta(result.ledger.meta??{},metaOps);if(projectMerge.conflicts.length){await persist(s=>({...s,ledger:remote.ledger}));syncFeedback='请选择要保留的项目版本。';setView('projects');notice('项目方案在两端被修改，请选择保留版本。');return;}const recordsChanged=result.ledger.records.some((record,index)=>record!==remote.ledger.records[index]);
   const metaChanged=Object.keys(metaOps).some(key=>JSON.stringify(projectMerge.meta[key])!==JSON.stringify(remote.ledger.meta?.[key]));
   const needsUpload=recordsChanged||metaChanged;
-  const next=needsUpload?{...result.ledger,meta:projectMerge.meta,updatedAt:new Date().toISOString()}:remote.ledger;
-  if(needsUpload){try{const saved=await cloudWrite(next,remote.sha);writtenSha=saved.sha||saved.content?.sha||null;}catch(e){if((e.conflict||e.message.includes('(409)'))&&retry<2)continue;throw e;}}
+  let next=needsUpload?{...result.ledger,meta:projectMerge.meta,updatedAt:new Date().toISOString()}:remote.ledger;
+  if(needsUpload){try{const saved=await cloudWrite(next,remote.sha,ops,metaOps);if(!saved)return;writtenSha=saved.sha||saved.content?.sha||null;if(saved.ledger)next=saved.ledger;}catch(e){if((e.conflict||e.message.includes('(409)'))&&retry<2)continue;throw e;}}
   await persist(s=>({...acknowledge(s,next,ops,metaOps,new Date().toISOString()),remoteSha:writtenSha}));logEvent('sync','success',performance.now()-syncStarted);finishSuccessfulSync();render();return;
  }
 }catch(e){if(syncWasStopped())return;logEvent('sync','failed:'+(/令牌|登录/.test(e.message)?'credential':/大文件/.test(e.message)?'github-blob':/校验/.test(e.message)?'ledger-validation':/本机/.test(e.message)?'local-bridge':'request'),performance.now()-syncStarted);notice('同步暂未完成：'+e.message.replace(/[。.]$/,'')+'。当前设备的修改仍保留。');pauseAutoSync('同步失败，待同步修改已保留。自动同步已暂停，可手动重试。');}finally{busy=false;setSyncControls(false);}}
@@ -170,7 +258,7 @@ async function rebuildFromGitHub(){
   const remote=await cloudRead(true);
   ensureSyncActive();
   const before=await dbGet()||state;
-  const pendingSignature=s=>JSON.stringify([s.pending,s.pendingMeta]);
+  const pendingSignature=s=>JSON.stringify([s.pending,s.pendingMeta,s.syncBatch?.id]);
   const signature=pendingSignature(before);
   const count=remote.ledger.records.filter(r=>!r.deleted).length;
   const settings=Object.keys(before.pendingMeta).length;
@@ -181,7 +269,7 @@ async function rebuildFromGitHub(){
   }
   await persist(current=>{
    if(pendingSignature(current)!==signature||current.remoteSha!==before.remoteSha)throw Error('本机账本已有新修改，请重新检查后重试');
-   return {...current,ledger:remote.ledger,remoteSha:remote.sha,pending:[],pendingMeta:{},lastSync:new Date().toISOString()};
+   return {...current,ledger:remote.ledger,remoteSha:remote.sha,pending:[],pendingMeta:{},syncBatch:null,lastSync:new Date().toISOString()};
   });
   conflicts=[];
   bulkUndo=null;
@@ -234,6 +322,7 @@ function setAutoSyncPaused(paused){
 }
 function pauseAutoSync(message){
  clearTimeout(syncTimer);
+ clearTimeout(confirmationTimer);
  setAutoSyncPaused(true);
  syncStage='';
  syncFeedback=message;
@@ -318,9 +407,10 @@ async function start(){
   $('cancelSync').disabled=true;
   syncController?.abort();
  };
- window.addEventListener('online',()=>{render();runAutoSync();});
- window.addEventListener('offline',render);
- runAutoSync();
+ window.addEventListener('online',()=>{syncStatus();if(!localMode&&state.syncBatch&&token)sync();else runAutoSync();});
+ window.addEventListener('offline',()=>syncStatus());
+ if(!localMode&&state.syncBatch&&token&&navigator.onLine)sync(false,true);
+ else runAutoSync();
  if('serviceWorker'in navigator)navigator.serviceWorker.register('./sw.js',{updateViaCache:'none'}).catch(()=>{});
 }
 let fxData=null,fxBusy=false,fxError='',fxAttempt=0;
