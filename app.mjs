@@ -34,7 +34,7 @@ function dbGet(){return new Promise((resolve,reject)=>{const r=db.transaction('s
 function persist(update=s=>s){const job=writeChain.catch(()=>{}).then(()=>new Promise((resolve,reject)=>{const tx=db.transaction('state','readwrite'),store=tx.objectStore('state');let next;const request=store.get('main');request.onsuccess=()=>{try{next=typeof update==='function'?update(request.result||state):update;store.put(next,'main');}catch(e){reject(e);tx.abort();}};tx.oncomplete=()=>{state=next;resolve();};tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error||Error('本地保存被取消'));}));writeChain=job;return job;}
 async function jsonFetch(url,options={}){const requestOptions=url.split('?')[0]==='/api/cloud'?options:{...options,signal:AbortSignal.timeout(url==='/api/backup'?240000:30000)};const response=await fetch(url,requestOptions);if(!response.ok){let message;try{message=(await response.json()).error;}catch{}throw Error(message||`请求失败 (${response.status})`);}return response.json();}
 function pendingCount(){return state.pending.length+Object.keys(state.pendingMeta).length;}
-let syncStage='',syncElapsedTimer,syncClockStart;
+let syncStage='',syncElapsedTimer,syncClockStart,syncController,autoSyncPaused=false;
 function setSyncStage(stage){syncStage=stage+'…';syncStatus();}
 function syncStatus(message){$('connection').textContent=navigator.onLine?'已连接网络':'离线可记账';$('syncLine').textContent=message||syncStage||`${state.pending.length?`${state.pending.length} 笔待同步 · `:''}${Object.keys(state.pendingMeta).length?'设置修改待同步 · ':''}${state.lastSync?'上次同步 '+new Date(state.lastSync).toLocaleString('zh-CN',{hour12:false}):'已保存在当前设备'}${localMode?' · Windows 已连接 GitHub':token?' · 已填写 GitHub 令牌':' · 尚未连接 GitHub'}`;}
 function monthRange(){const start=$('month').value,end=$('monthEnd').value||start;return {start,end};}
@@ -79,7 +79,7 @@ function setView(v){if(v==='accounts'){balanceTrendToLatest=true;accountMonth=nu
 function hint(){const kind=$('recordForm').elements.kind.value;$('investmentFields').hidden=!['理财支出','投资支出','国债支出','理财余额','投资余额','国债余额'].includes(kind);$('amountHint').textContent=kind==='收入'?'收入填正数，退款或冲回填负数。保存时自动转换为原账本的入账负号。':['理财余额','投资余额','国债余额'].includes(kind)?'这里填写当前余额，不计入收入和支出。':'支出、投入填正数；退款、转入填负数。账户往来不计入日常收支。';}
 function openEditor(id=null){const grouped=id?all().find(r=>r.id===id):null;if(grouped?.provident?.group){openProvident(grouped);return;}renderEditorOptions();editing=id;const r=id?all().find(r=>r.id===id):null;editingRecord=r;const f=$('recordForm');f.reset();f.elements.kind.innerHTML=[...new Set([...KINDS,...(r?[r.kind]:[])].map(kindLabel))].map(k=>`<option value="${escape(k)}">${escape(kindLabel(k))}</option>`).join('');for(const k of ['date','kind','category','description','account','currency'])f.elements[k].value=(k==='kind'&&r?kindLabel(r.kind):r?.[k])??({date:dayToday(),kind:'支出',account:localStorage.getItem('ll-last-account')||'中行',currency:$('currency').value==='ALL'?'CNY':$('currency').value}[k]||'');f.elements.tags.value=r?tagsOf(r,currentLedger().meta).join('，'):'';f.elements.investmentAsset.value=r?(r.investment?.market||(isInvestment(r)&&assetOf(r)==='fund'?marketOf(r):assetOf(r))):'us';f.elements.investmentAction.value=r?.investment?.action||(r&&isValuation(r)?'valuation':r?.amount<0?'sell':'buy');platformOptions(r?.investment?.platform||'');f.elements.remainingValue.value=r?.investment?.positionRemainingValue??r?.investment?.remainingValue??'';f.elements.costSold.value=r?.investment?.costSold??'';f.elements.investmentClosed.checked=!!r?.investment?.closed;f.elements.amount.value=r?(r.investment?.positionValue??(r.kind==='收入'?-r.amount:r.amount)):'';$('editorTitle').textContent=r?'编辑这笔账':'记一笔';$('delete').hidden=!r;$('sourceHint').textContent=r?.source?`原始来源：${r.source.file} / ${r.source.sheet} / ${r.source.cell}，原始 Excel 保持不变。`:'';hint();investmentHint();$('editor').showModal();if(!r)setTimeout(()=>f.elements.amount.focus(),50);}
 function replacePending(s,record,old){return queueRecord(s,record,old);}
-async function saveRecord(again=false){if(saving)return;const f=$('recordForm');if(!f.reportValidity())return;saving=true;const old=editingRecord,kind=f.elements.kind.value;const r={...old,id:old?.id||uid(),version:uid(),date:f.elements.date.value,kind,category:f.elements.category.value.trim(),description:f.elements.description.value.trim(),account:f.elements.account.value.trim(),currency:f.elements.currency.value,amount:Math.round(Number(f.elements.amount.value)*100)/100*(kind==='收入'?-1:1),deleted:false,updatedAt:new Date().toISOString()};try{r.tags=normalizeTags(f.elements.tags.value);r.tagSource={method:'manual',at:new Date().toISOString(),reviewed:true};if(!r.tags.length&&!old)r.tags=inferTags(r,currentLedger().meta);if(!isInvestment(r)&&!isValuation(r))delete r.investment;else{const selectedAsset=f.elements.investmentAsset.value,asset=['cn','us'].includes(selectedAsset)?'fund':selectedAsset,action=f.elements.investmentAction.value;r.investment={...(old?.investment||{}),asset,action,platform:f.elements.investmentPlatform.value.trim()};delete r.investment.market;if(action!=='valuation'){delete r.investment.breakdown;delete r.investment.breakdownPartial;delete r.investment.positionValue;}if(action!=='sell')for(const k of ['remainingValue','positionRemainingValue','costSold','closed'])delete r.investment[k];if(asset==='fund'&&!['cn','us'].includes(selectedAsset)&&!old)throw Error('新投资记录请选择A股或美股；历史合并仅用于保留旧记录。');if(['cn','us'].includes(selectedAsset))r.investment.market=selectedAsset;if(r.investment.market&&(!r.investment.platform||/[|｜+＋]/.test(r.investment.platform)))throw Error('请选择单个平台，不要将多个平台合并填写。');if(r.currency!=='CNY')throw Error('当前投资收益按人民币成本核算，请先填写实际人民币金额。');r.kind=asset==='bond'?(action==='valuation'?'国债余额':'国债支出'):(action==='valuation'?'投资余额':'投资支出');if(action==='buy'||action==='valuation')r.amount=Math.abs(r.amount);else r.amount=-Math.abs(r.amount);if(action==='valuation'&&r.investment.market){const ps=portfolioBefore(all(),old,r.date),target=ps.positions.find(p=>p.market===selectedAsset&&p.platform===r.investment.platform);if(ps.unallocated||!target||target.value===null)throw Error('请先到投资收益 → 更新股票平台拆分估值，完整建立各平台估值。');const breakdown=buildBreakdown(ps.positions.filter(p=>['cn','us'].includes(p.market)&&p.platform!=='历史合并').map(p=>({market:p.market,platform:p.platform,value:p.market===selectedAsset&&p.platform===r.investment.platform?r.amount:p.value})));r.investment.positionValue=r.amount;r.investment.breakdown=breakdown;r.amount=round(breakdown.reduce((n,p)=>n+p.value,0));}else if(action==='valuation'&&old?.investment?.breakdown){r.investment.breakdown=old.investment.breakdown;if(round(r.investment.breakdown.reduce((n,p)=>n+p.value,0))!==r.amount)throw Error('这是一笔平台拆分总估值，请在投资收益的平台拆分界面更新。');}if(action==='sell'){const closed=f.elements.investmentClosed.checked,v=f.elements.remainingValue.value;if(!closed&&!v)throw Error('部分卖出请填写剩余持仓估值；全部卖出请勾选清仓。');r.investment.remainingValue=closed?0:Number(v);r.investment.closed=closed;if(r.investment.market){const ps=portfolioBefore(all(),old,r.date),target=ps.positions.find(p=>p.market===selectedAsset&&p.platform===r.investment.platform);if(!target||target.value===null||ps.unallocated)throw Error('请先补齐各平台拆分估值，再记录股票卖出。');r.investment.positionRemainingValue=r.investment.remainingValue;r.investment.remainingValue=round(ps.groups.find(g=>g.asset==='fund').value-target.value+r.investment.positionRemainingValue);if(closed&&target.cost!==null)r.investment.costSold=target.cost;}if(f.elements.costSold.value)r.investment.costSold=Number(f.elements.costSold.value);}}validateLedger({schema:1,records:[r]});await persist(s=>replacePending(s,r,old));localStorage.setItem('ll-last-account',r.account);$('editor').close();if(!old){$('month').value=r.date.slice(0,7);$('monthEnd').value=$('month').value;$('currency').value=r.currency;}render();toast('已保存到本机，正在同步。');scheduleSync();if(again)openEditor();}catch(e){logEvent('record-save','failed');toast('保存失败：'+e.message);}finally{saving=false;}}
+async function saveRecord(again=false){if(saving)return;const f=$('recordForm');if(!f.reportValidity())return;saving=true;const old=editingRecord,kind=f.elements.kind.value;const r={...old,id:old?.id||uid(),version:uid(),date:f.elements.date.value,kind,category:f.elements.category.value.trim(),description:f.elements.description.value.trim(),account:f.elements.account.value.trim(),currency:f.elements.currency.value,amount:Math.round(Number(f.elements.amount.value)*100)/100*(kind==='收入'?-1:1),deleted:false,updatedAt:new Date().toISOString()};try{r.tags=normalizeTags(f.elements.tags.value);r.tagSource={method:'manual',at:new Date().toISOString(),reviewed:true};if(!r.tags.length&&!old)r.tags=inferTags(r,currentLedger().meta);if(!isInvestment(r)&&!isValuation(r))delete r.investment;else{const selectedAsset=f.elements.investmentAsset.value,asset=['cn','us'].includes(selectedAsset)?'fund':selectedAsset,action=f.elements.investmentAction.value;r.investment={...(old?.investment||{}),asset,action,platform:f.elements.investmentPlatform.value.trim()};delete r.investment.market;if(action!=='valuation'){delete r.investment.breakdown;delete r.investment.breakdownPartial;delete r.investment.positionValue;}if(action!=='sell')for(const k of ['remainingValue','positionRemainingValue','costSold','closed'])delete r.investment[k];if(asset==='fund'&&!['cn','us'].includes(selectedAsset)&&!old)throw Error('新投资记录请选择A股或美股；历史合并仅用于保留旧记录。');if(['cn','us'].includes(selectedAsset))r.investment.market=selectedAsset;if(r.investment.market&&(!r.investment.platform||/[|｜+＋]/.test(r.investment.platform)))throw Error('请选择单个平台，不要将多个平台合并填写。');if(r.currency!=='CNY')throw Error('当前投资收益按人民币成本核算，请先填写实际人民币金额。');r.kind=asset==='bond'?(action==='valuation'?'国债余额':'国债支出'):(action==='valuation'?'投资余额':'投资支出');if(action==='buy'||action==='valuation')r.amount=Math.abs(r.amount);else r.amount=-Math.abs(r.amount);if(action==='valuation'&&r.investment.market){const ps=portfolioBefore(all(),old,r.date),target=ps.positions.find(p=>p.market===selectedAsset&&p.platform===r.investment.platform);if(ps.unallocated||!target||target.value===null)throw Error('请先到投资收益 → 更新股票平台拆分估值，完整建立各平台估值。');const breakdown=buildBreakdown(ps.positions.filter(p=>['cn','us'].includes(p.market)&&p.platform!=='历史合并').map(p=>({market:p.market,platform:p.platform,value:p.market===selectedAsset&&p.platform===r.investment.platform?r.amount:p.value})));r.investment.positionValue=r.amount;r.investment.breakdown=breakdown;r.amount=round(breakdown.reduce((n,p)=>n+p.value,0));}else if(action==='valuation'&&old?.investment?.breakdown){r.investment.breakdown=old.investment.breakdown;if(round(r.investment.breakdown.reduce((n,p)=>n+p.value,0))!==r.amount)throw Error('这是一笔平台拆分总估值，请在投资收益的平台拆分界面更新。');}if(action==='sell'){const closed=f.elements.investmentClosed.checked,v=f.elements.remainingValue.value;if(!closed&&!v)throw Error('部分卖出请填写剩余持仓估值；全部卖出请勾选清仓。');r.investment.remainingValue=closed?0:Number(v);r.investment.closed=closed;if(r.investment.market){const ps=portfolioBefore(all(),old,r.date),target=ps.positions.find(p=>p.market===selectedAsset&&p.platform===r.investment.platform);if(!target||target.value===null||ps.unallocated)throw Error('请先补齐各平台拆分估值，再记录股票卖出。');r.investment.positionRemainingValue=r.investment.remainingValue;r.investment.remainingValue=round(ps.groups.find(g=>g.asset==='fund').value-target.value+r.investment.positionRemainingValue);if(closed&&target.cost!==null)r.investment.costSold=target.cost;}if(f.elements.costSold.value)r.investment.costSold=Number(f.elements.costSold.value);}}validateLedger({schema:1,records:[r]});await persist(s=>replacePending(s,r,old));localStorage.setItem('ll-last-account',r.account);$('editor').close();if(!old){$('month').value=r.date.slice(0,7);$('monthEnd').value=$('month').value;$('currency').value=r.currency;}render();toast(autoSyncEnabled()?'已保存到本机，等待自动同步。':'已保存到本机，可点「同步账本」上传。');scheduleSync();if(again)openEditor();}catch(e){logEvent('record-save','failed');toast('保存失败：'+e.message);}finally{saving=false;}}
 async function deleteRecord(){if(saving||!editingRecord||!confirm('删除这笔账？同步后其他设备也会删除，原始 Excel 不会修改。'))return;const old=editingRecord,record={...old,version:uid(),deleted:true,updatedAt:new Date().toISOString()};await persist(s=>replacePending(s,record,old));$('editor').close();render();toast('已删除，等待同步。');scheduleSync();}
 function b64(s){const b=new TextEncoder().encode(s);let v='';for(let i=0;i<b.length;i+=0x8000)v+=String.fromCharCode(...b.subarray(i,i+0x8000));return btoa(v);}
 function decode(s){return new TextDecoder().decode(Uint8Array.from(atob(s.replace(/\n/g,'')),c=>c.charCodeAt(0)));}
@@ -87,7 +87,7 @@ const githubURL=()=>`https://api.github.com/repos/${REPO}/contents/${PATH.split(
 async function githubRequest(stage,url,options,handleResponse){
  setSyncStage(stage);
  try{
-  return await handleResponse(await fetch(url,options));
+  return await handleResponse(await fetch(url,{...options,signal:syncController?.signal}));
  }catch(e){
   if(e.name==='AbortError')throw Error(stage+'被浏览器中止，请保持页面在前台后重试');
   if(e instanceof TypeError)throw Error(stage+'时浏览器未能完成 GitHub 请求。可重试；若 GitHub 已保存，重试会自动确认');
@@ -104,7 +104,7 @@ function checkGitHubRead(res){
 let lastRemoteRead;
 async function cloudRead(force=false){
  const known=!force&&!pendingCount()?state.remoteSha:'';
- if(localMode){setSyncStage('通过 Windows 服务读取 GitHub 账本');try{return await jsonFetch('/api/cloud'+(known?'?knownSha='+encodeURIComponent(known):''));}catch(e){if(e instanceof TypeError)throw Error('无法连接本机账本服务，请启动 Windows 账本服务后重试');throw e;}}
+ if(localMode){setSyncStage('通过 Windows 服务读取 GitHub 账本');try{return await jsonFetch('/api/cloud'+(known?'?knownSha='+encodeURIComponent(known):''),{signal:syncController?.signal});}catch(e){if(e instanceof TypeError)throw Error('无法连接本机账本服务，请启动 Windows 账本服务后重试');throw e;}}
  const headers=authHeaders(token);
  const meta=await githubRequest('读取 GitHub 账本版本',githubURL(),{headers,cache:'no-store'},res=>{
   checkGitHubRead(res);
@@ -119,10 +119,10 @@ async function cloudRead(force=false){
  return lastRemoteRead;
 }
 
-async function cloudWrite(ledger,sha){if(localMode){setSyncStage('通过 Windows 服务上传账本修改');return jsonFetch('/api/cloud',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ledger,sha})});}return githubRequest('上传账本修改',githubURL().split('?')[0],{method:'PUT',headers:{...authHeaders(token),'Content-Type':'application/json'},body:JSON.stringify({message:'账本：同步流水',content:b64(JSON.stringify(ledger)),sha,branch:'main'})},res=>{if(!res.ok){const e=Error(res.status===403?'GitHub 拒绝写入（403），请检查令牌是否有 Contents 写权限或 API 是否限流':`GitHub 返回 HTTP ${res.status}`);e.conflict=[409,422].includes(res.status);throw e;}return res.json();});}
-async function sync(force=false){if(busy)return;if(!localMode&&!token){syncStatus('已保存在当前设备。请到「同步与备份」连接 GitHub。');return;}if(!navigator.onLine){syncStatus('离线中，修改已保存在当前设备，联网后自动补同步。');return;}const syncStarted=performance.now();busy=true;setSyncControls(true);notice('');setSyncStage('正在同步');try{
+async function cloudWrite(ledger,sha){if(localMode){setSyncStage('通过 Windows 服务上传账本修改');return jsonFetch('/api/cloud',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ledger,sha}),signal:syncController?.signal});}return githubRequest('上传账本修改',githubURL().split('?')[0],{method:'PUT',headers:{...authHeaders(token),'Content-Type':'application/json'},body:JSON.stringify({message:'账本：同步流水',content:b64(JSON.stringify(ledger)),sha,branch:'main'})},res=>{if(!res.ok){const e=Error(res.status===403?'GitHub 拒绝写入（403），请检查令牌是否有 Contents 写权限或 API 是否限流':`GitHub 返回 HTTP ${res.status}`);e.conflict=[409,422].includes(res.status);throw e;}return res.json();});}
+async function sync(force=false){if(busy)return;if(!localMode&&!token){syncStatus('已保存在当前设备。请到「同步与备份」连接 GitHub。');return;}if(!navigator.onLine){syncStatus('离线中，修改已保存在当前设备。');return;}const syncStarted=performance.now();busy=true;setSyncControls(true);notice('');setSyncStage('正在同步');try{
  for(let retry=0;retry<3;retry++){
-  let remote=await cloudRead(force);await persist();if(remote.unchanged){if(pendingCount())remote=await cloudRead(true);else{await persist(s=>({...s,lastSync:new Date().toISOString()}));notice('');syncStage='';syncStatus();logEvent('sync','unchanged',performance.now()-syncStarted);if(pendingCount())scheduleSync();return;}}let writtenSha=remote.sha;const ops=state.pending.slice();const metaOps={...state.pendingMeta};const result=mergePending(remote.ledger,ops);conflicts=result.conflicts;
+  let remote=await cloudRead(force);await persist();ensureSyncActive();if(remote.unchanged){if(pendingCount()){remote=await cloudRead(true);ensureSyncActive();}else{await persist(s=>({...s,lastSync:new Date().toISOString()}));notice('');syncStage='';syncStatus();logEvent('sync','unchanged',performance.now()-syncStarted);if(pendingCount())scheduleSync();return;}}let writtenSha=remote.sha;const ops=state.pending.slice();const metaOps={...state.pendingMeta};const result=mergePending(remote.ledger,ops);conflicts=result.conflicts;
   if(conflicts.length){await persist(s=>({...s,ledger:remote.ledger}));render();notice('有 '+conflicts.length+' 笔账在两端被修改，请在下方选择保留的版本。');return;}
   const projectMerge=mergeProjectMeta(result.ledger.meta??{},metaOps);if(projectMerge.conflicts.length){await persist(s=>({...s,ledger:remote.ledger}));setView('projects');notice('项目方案在两端被修改，请选择保留版本。');return;}const recordsChanged=result.ledger.records.some((record,index)=>record!==remote.ledger.records[index]);
   const metaChanged=Object.keys(metaOps).some(key=>JSON.stringify(projectMerge.meta[key])!==JSON.stringify(remote.ledger.meta?.[key]));
@@ -131,7 +131,7 @@ async function sync(force=false){if(busy)return;if(!localMode&&!token){syncStatu
   if(needsUpload){try{const saved=await cloudWrite(next,remote.sha);writtenSha=saved.sha||saved.content?.sha||null;}catch(e){if((e.conflict||e.message.includes('(409)'))&&retry<2)continue;throw e;}}
   await persist(s=>({...acknowledge(s,next,ops,metaOps,new Date().toISOString()),remoteSha:writtenSha}));logEvent('sync','success',performance.now()-syncStarted);notice('');syncStage='';render();if(pendingCount())scheduleSync();return;
  }
-}catch(e){logEvent('sync','failed:'+(/令牌|登录/.test(e.message)?'credential':/大文件/.test(e.message)?'github-blob':/校验/.test(e.message)?'ledger-validation':/本机/.test(e.message)?'local-bridge':'request'),performance.now()-syncStarted);notice('同步暂未完成：'+e.message.replace(/[。.]$/,'')+'。当前设备的修改仍保留。');syncStatus('同步失败，待同步修改已保留。');}finally{busy=false;setSyncControls(false);}}
+}catch(e){if(syncWasStopped())return;logEvent('sync','failed:'+(/令牌|登录/.test(e.message)?'credential':/大文件/.test(e.message)?'github-blob':/校验/.test(e.message)?'ledger-validation':/本机/.test(e.message)?'local-bridge':'request'),performance.now()-syncStarted);notice('同步暂未完成：'+e.message.replace(/[。.]$/,'')+'。当前设备的修改仍保留。');syncStatus('同步失败，待同步修改已保留。');}finally{busy=false;setSyncControls(false);}}
 async function rebuildFromGitHub(){
  if(busy||localMode)return;
  if(!token){toast('请先在此设备配置 GitHub 访问令牌。');return;}
@@ -140,6 +140,7 @@ async function rebuildFromGitHub(){
  setSyncControls(true);
  try{
   const remote=await cloudRead(true);
+  ensureSyncActive();
   const before=await dbGet()||state;
   const pendingSignature=s=>JSON.stringify([s.pending,s.pendingMeta]);
   const signature=pendingSignature(before);
@@ -162,6 +163,7 @@ async function rebuildFromGitHub(){
   render();
   toast('已用 GitHub 账本重建本机数据。');
  }catch(e){
+  if(syncWasStopped())return;
   notice('重建失败：'+e.message.replace(/[。.]$/,'')+'。');
   syncStatus('重建未完成，本机已保存的数据仍可使用。');
  }finally{
@@ -173,12 +175,25 @@ function renderSyncElapsed(running){
  const seconds=Math.floor((performance.now()-syncClockStart)/1000);
  $('syncElapsed').textContent=` · ${running?'已等待':'本次耗时'} ${seconds} 秒`;
 }
+function ensureSyncActive(){
+ if(syncController?.signal.aborted)throw Error('已停止等待');
+}
+function syncWasStopped(){
+ if(!syncController?.signal.aborted)return false;
+ syncStage='';
+ syncStatus('已停止等待。修改保留在本机，下次同步会核对 GitHub。');
+ return true;
+}
 function setSyncControls(disabled){
+ $('cancelSync').hidden=!disabled;
  if(disabled){
+  syncController=new AbortController();
+  $('cancelSync').disabled=false;
   syncClockStart=performance.now();
   renderSyncElapsed(true);
   syncElapsedTimer=setInterval(()=>renderSyncElapsed(true),1000);
  }else{
+  syncController=null;
   clearInterval(syncElapsedTimer);
   renderSyncElapsed(false);
   if(syncStage&&$('syncLine').textContent===syncStage){syncStage='';syncStatus();}
@@ -186,7 +201,16 @@ function setSyncControls(disabled){
  }
  for(const id of ['sync','connect','disconnect','refreshFromGitHub','rebuildFromGitHub'])$(id).disabled=disabled;
 }
-function scheduleSync(){clearTimeout(syncTimer);syncTimer=setTimeout(sync,1800);}
+function autoSyncEnabled(){
+ return $('autoSync').checked&&!autoSyncPaused;
+}
+function runAutoSync(){
+ if(autoSyncEnabled())return sync();
+}
+function scheduleSync(){
+ clearTimeout(syncTimer);
+ if(autoSyncEnabled())syncTimer=setTimeout(runAutoSync,1800);
+}
 function renderConflicts(){ $('conflictsPanel').hidden=!conflicts.length;$('conflicts').innerHTML=conflicts.map(c=>`<div class="conflict"><strong>${escape(c.local.date)} · ${escape(c.local.category)}</strong><pre>本机：${escape([c.local.kind,c.local.description,c.local.account,money(c.local.amount,c.local.currency),c.local.deleted?'已删除':''].join(' · '))}\n云端：${escape(c.remote?[c.remote.kind,c.remote.description,c.remote.account,money(c.remote.amount,c.remote.currency),c.remote.deleted?'已删除':''].join(' · '):'没有这笔记录')}</pre><button class="primary" data-conflict="${escape(c.id)}" data-choice="local">保留本机版本</button> <button class="secondary" data-conflict="${escape(c.id)}" data-choice="remote">保留云端版本</button></div>`).join('');}
 async function chooseConflict(id,choice){const c=conflicts.find(x=>x.id===id);if(!c)return;await persist(s=>{const pending=s.pending.filter(p=>p.record.id!==id);if(choice==='local')pending.push({baseVersion:c.remote?.version??null,record:{...c.local,version:uid(),updatedAt:new Date().toISOString()}});return {...s,pending};});conflicts=conflicts.filter(x=>x.id!==id);render();scheduleSync();}
 function download(content,name,type){const url=URL.createObjectURL(new Blob([content],{type}));const a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),10000);}
@@ -217,13 +241,13 @@ async function importPending(file){
   return {...current,pending:[...pending.values()],pendingMeta:{...current.pendingMeta,...meta}};
  });
  render();
- scheduleSync();
+ await sync();
 }
 async function restore(file){if(!file)return;if(busy)throw Error('请等待同步完成后再恢复。');const incoming=validateLedger(JSON.parse(await file.text()));if(!confirm(`从文件恢复 ${incoming.records.length} 笔记录？现有不同版本会进入冲突核对。建议先下载当前 JSON。`))return;await persist(s=>{const base=new Map(s.ledger.records.map(r=>[r.id,r]));let pending=s.pending.slice();for(const r of incoming.records){const current=base.get(r.id);if(current&&JSON.stringify(current)===JSON.stringify(r))continue;if(pending.some(o=>o.record.id===r.id))continue;pending.push({baseVersion:current?r.version:null,record:{...r,version:uid(),updatedAt:new Date().toISOString()}});}return {...s,ledger:s.ledger.records.length?s.ledger:{...incoming,records:[]},pending};});render();toast('恢复文件已载入，等待同步。');scheduleSync();}
 async function start(){
  try{db=await dbOpen();const saved=await dbGet();if(saved){validateLedger(saved.ledger);state={...state,...saved};}if(localMode)try{const status=await jsonFetch('/api/status');if(status.nasPath)$('nasPath').value=status.nasPath;}catch{}if(localMode&&!state.ledger.records.length){const seed=validateLedger(await jsonFetch('/api/ledger'));await persist({...state,ledger:seed});}if(!state.ledger.records.length&&!token&&!localMode)notice('此设备首次使用。到「同步与备份」连接 GitHub，即可获取同一份账本。');
  $('localMode').hidden=!localMode;$('settingsForm').hidden=localMode;$('nasPath').readOnly=!localMode;if(!localMode)$('backup').textContent='请求 Windows 备份';$('token').value=token;$('remember').checked=!!localStorage.getItem('ll-token');
- const months=[...new Set(all().map(r=>r.date.slice(0,7)))].sort();$('month').value=months.at(-1)||dayToday().slice(0,7);$('monthEnd').value=$('month').value;$('kindFilter').innerHTML+=[...new Set([...KINDS,...all().map(r=>r.kind)].map(kindLabel))].map(k=>`<option value="${escape(k)}">${escape(k==='-'?'账户往来':kindLabel(k))}</option>`).join('');render();if(localMode||token)sync();
+ const months=[...new Set(all().map(r=>r.date.slice(0,7)))].sort();$('month').value=months.at(-1)||dayToday().slice(0,7);$('monthEnd').value=$('month').value;$('kindFilter').innerHTML+=[...new Set([...KINDS,...all().map(r=>r.kind)].map(kindLabel))].map(k=>`<option value="${escape(k)}">${escape(k==='-'?'账户往来':kindLabel(k))}</option>`).join('');$('autoSync').checked=(localStorage.getItem('ll-auto-sync')??String(localMode))==='true';render();
 }catch(e){notice('本地账本无法打开：'+e.message+'。请保留当前浏览器数据，不要清理缓存。');$('add').disabled=true;return;}
  document.querySelectorAll('.nav').forEach(b=>b.onclick=()=>setView(b.dataset.view));$('add').onclick=()=>openEditor();$('closeEditor').onclick=()=>$('editor').close();$('recordForm').onsubmit=e=>{e.preventDefault();saveRecord();};$('recordForm').elements.kind.onchange=hint;$('saveAnother').onclick=()=>saveRecord(true);$('delete').onclick=()=>deleteRecord().catch(e=>toast(e.message));$('sync').onclick=()=>sync();$('more').onclick=()=>{pageSize+=150;render();};
  for(const id of ['month','monthEnd','currency','kindFilter','accountFilter','tagFilter'])$(id).onchange=()=>{if($('month').value>$('monthEnd').value){if(id==='month')$('monthEnd').value=$('month').value;else $('month').value=$('monthEnd').value;}pageSize=150;bulkSelection.clear();render();};$('search').oninput=()=>{pageSize=150;bulkSelection.clear();render();};$('rows').onclick=e=>{const row=e.target.closest('[data-id]');if(row){if(bulkMode)toggleBulkRow(row.dataset.id);else openEditor(row.dataset.id);}};$('rows').onkeydown=e=>{if(['Enter',' '].includes(e.key)&&e.target.dataset.id){e.preventDefault();if(bulkMode)toggleBulkRow(e.target.dataset.id);else openEditor(e.target.dataset.id);}};$('issues').onclick=e=>{if(e.target.dataset.issueId)openEditor(e.target.dataset.issueId);};$('conflicts').onclick=e=>{if(e.target.dataset.conflict)chooseConflict(e.target.dataset.conflict,e.target.dataset.choice).catch(e=>toast(e.message));};
@@ -237,7 +261,23 @@ async function start(){
   importPending(file).catch(e=>toast('导入失败：'+e.message));
  };
 
- window.addEventListener('online',()=>{render();sync();});window.addEventListener('offline',render);document.addEventListener('visibilitychange',()=>{if(!document.hidden)sync();});setInterval(()=>{if(!document.hidden&&(localMode||token))sync();},60000);if('serviceWorker'in navigator)navigator.serviceWorker.register('./sw.js',{updateViaCache:'none'}).catch(()=>{});
+ $('autoSync').onchange=()=>{
+  localStorage.setItem('ll-auto-sync',String($('autoSync').checked));
+  autoSyncPaused=false;
+  if(localMode||token)runAutoSync();
+ };
+ $('cancelSync').onclick=()=>{
+  autoSyncPaused=true;
+  clearTimeout(syncTimer);
+  $('cancelSync').disabled=true;
+  syncController?.abort();
+ };
+ window.addEventListener('online',()=>{render();runAutoSync();});
+ window.addEventListener('offline',render);
+ document.addEventListener('visibilitychange',()=>{if(!document.hidden)runAutoSync();});
+ setInterval(()=>{if(!document.hidden&&(localMode||token))runAutoSync();},60000);
+ if(localMode||token)runAutoSync();
+ if('serviceWorker'in navigator)navigator.serviceWorker.register('./sw.js',{updateViaCache:'none'}).catch(()=>{});
 }
 let fxData=null,fxBusy=false,fxError='',fxAttempt=0;
 try{const cached=JSON.parse(localStorage.getItem('ll-fx')||'null');if(cached&&Number.isFinite(cached.fetchedAt))fxData={...parseRates(cached.rows),fetchedAt:cached.fetchedAt};}catch{}
