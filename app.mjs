@@ -31,7 +31,7 @@ function getBalanceHistory(unit='month'){const ledger=currentLedger(),records=al
 function dayToday(){return new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(new Date());}
 function dbOpen(){return new Promise((resolve,reject)=>{const r=indexedDB.open('LifeLedger',1);r.onupgradeneeded=()=>r.result.createObjectStore('state');r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});}
 function dbGet(){return new Promise((resolve,reject)=>{const r=db.transaction('state').objectStore('state').get('main');r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});}
-function persist(update=s=>s){const job=writeChain.catch(()=>{}).then(()=>new Promise((resolve,reject)=>{const tx=db.transaction('state','readwrite'),store=tx.objectStore('state');let next;const request=store.get('main');request.onsuccess=()=>{try{next=typeof update==='function'?update(request.result||state):update;store.put(next,'main');}catch(e){reject(e);tx.abort();}};tx.oncomplete=()=>{state=next;resolve();};tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error||Error('本地保存被取消'));}));writeChain=job;return job;}
+function persist(update=s=>s){if(!localMode)return Promise.reject(Error('旧账本已归档，请前往 FinanceLedger'));const job=writeChain.catch(()=>{}).then(()=>new Promise((resolve,reject)=>{const tx=db.transaction('state','readwrite'),store=tx.objectStore('state');let next;const request=store.get('main');request.onsuccess=()=>{try{next=typeof update==='function'?update(request.result||state):update;store.put(next,'main');}catch(e){reject(e);tx.abort();}};tx.oncomplete=()=>{state=next;resolve();};tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error||Error('本地保存被取消'));}));writeChain=job;return job;}
 async function jsonFetch(url,options={}){const requestOptions=url.split('?')[0]==='/api/cloud'?options:{...options,signal:AbortSignal.timeout(url==='/api/backup'?240000:30000)};const response=await fetch(url,requestOptions);if(!response.ok){let message;try{message=(await response.json()).error;}catch{}throw Error(message||`请求失败 (${response.status})`);}return response.json();}
 function pendingCount(){return state.pending.length+Object.keys(state.pendingMeta).length;}
 let syncStage='',syncElapsedTimer,syncClockStart,syncController,syncFeedback='',autoSyncPaused=localStorage.getItem('ll-auto-sync-paused')==='true';
@@ -198,7 +198,7 @@ async function cloudWrite(ledger,sha,ops,metaOps){
  error.conflict=true;
  throw error;
 }
-async function sync(force=false,checking=false){if(busy){if(checking)waitForBatch();return;}if(!localMode&&!token){syncStatus('已保存在当前设备。请到「同步与备份」连接 GitHub。');return;}if(!navigator.onLine){syncStatus('离线中，修改已保存在当前设备。');return;}const syncStarted=performance.now();busy=true;clearTimeout(syncTimer);clearTimeout(confirmationTimer);if(!checking)confirmationChecks=0;setSyncControls(true);setSyncStage('正在同步');try{
+async function sync(force=false,checking=false){if(!localMode)return;if(busy){if(checking)waitForBatch();return;}if(!localMode&&!token){syncStatus('已保存在当前设备。请到「同步与备份」连接 GitHub。');return;}if(!navigator.onLine){syncStatus('离线中，修改已保存在当前设备。');return;}const syncStarted=performance.now();busy=true;clearTimeout(syncTimer);clearTimeout(confirmationTimer);if(!checking)confirmationChecks=0;setSyncControls(true);setSyncStage('正在同步');try{
  if(!localMode){
   const latest=await dbGet();
   if(latest?.syncBatch&&await resumeBatch(latest.syncBatch))return;
@@ -407,6 +407,11 @@ async function start(){
   $('cancelSync').disabled=true;
   syncController?.abort();
  };
+ if(!localMode){
+  $('settingsForm').hidden=true;
+  for(const id of ['sync','add','autoSync','backup','dumpLogs','restore'])$(id).disabled=true;
+  syncStatus('旧账本已归档，可在「同步与备份」下载待同步修改。');
+ }
  window.addEventListener('online',()=>{syncStatus();if(!localMode&&state.syncBatch&&token)sync();else runAutoSync();});
  window.addEventListener('offline',()=>syncStatus());
  if(!localMode&&state.syncBatch&&token&&navigator.onLine)sync(false,true);
